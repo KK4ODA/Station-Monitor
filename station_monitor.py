@@ -439,7 +439,7 @@ class BatteryNote:
         self.warned = False
 
     def maybe_log(self, v: dict, raw: bytes = b"") -> None:
-        soc = v.get("soc_percent")
+        soc = round(v.get("soc_percent") or 0)
         if soc == self.soc and time.time() - self.at < 1800:
             return
         self.soc, self.at = soc, time.time()
@@ -449,7 +449,7 @@ class BatteryNote:
                  v.get("capacity_ah") or 0, v.get("remaining_ah") or 0, v.get("current_a") or 0,
                  v.get("voltage_v") or 0, raw.hex() or "not kept")
         bms = v.get("soc_bms")
-        if bms is not None and soc != bms and not self.warned:
+        if bms is not None and v.get("soc_source") != "counted" and soc != bms and not self.warned:
             self.warned = True
             log.warning("The BMS's SOC (%s%%) is far from remaining/capacity; using %.0f%%",
                         bms, soc)
@@ -494,20 +494,22 @@ class ChargeCount:
         if self.ah is None or self.bms_ah is None or abs(bms - self.bms_ah) >= 0.05:
             if self.counting and self.bms_ah is not None:
                 log.info("The BMS's remaining charge moves again (%.1f Ah); showing it", bms)
-            self.ah, self.bms_ah, self.counting = min(bms, cap), bms, False
+            self.ah, self.bms_ah, self.counting = bms, bms, False
         else:
             if self.at is not None and 0 < now - self.at <= COUNT_GAP_S:
-                self.ah = max(0.0, min(cap, self.ah + amps * (now - self.at) / 3600))
-            if not self.counting and abs(self.ah - min(bms, cap)) >= COUNT_MISSED_AH:
+                # Never above full, nor above what the BMS says when it reads over its rating.
+                top = max(cap, bms)
+                self.ah = max(0.0, min(top, self.ah + amps * (now - self.at) / 3600))
+            if not self.counting and abs(self.ah - bms) >= COUNT_MISSED_AH:
                 self.counting = True
                 log.warning("The BMS's remaining charge has stayed at %.1f Ah while %.1f Ah "
                             "went %s; the dashboard shows the monitor's own count",
-                            bms, abs(self.ah - min(bms, cap)),
-                            "out" if self.ah < min(bms, cap) else "in")
+                            bms, abs(self.ah - bms), "out" if self.ah < bms else "in")
         self.at = now
         if self.counting:
-            v = dict(v, remaining_bms_ah=bms, remaining_ah=round(self.ah, 2),
-                     soc_percent=round(self.ah / cap * 100, 1), soc_source="counted")
+            shown = min(self.ah, cap)
+            v = dict(v, remaining_bms_ah=bms, remaining_ah=round(shown, 2),
+                     soc_percent=round(shown / cap * 100, 1), soc_source="counted")
         else:
             v = dict(v, soc_source="bms")
         if self.path and now - self.saved >= 60:

@@ -109,6 +109,15 @@ class ChargeCount(unittest.TestCase):
         self.assertEqual(v["remaining_ah"], 320.0)
         self.assertEqual(v["soc_percent"], 100.0)
 
+    def test_a_bms_reading_over_its_rating_is_counted_down_from_there(self):
+        count = sm.ChargeCount()
+        v, t = self.run_for(count, 9, 331, -6)  # 0.9 Ah out: the BMS's 331 still stands
+        self.assertEqual(v["soc_source"], "bms")
+        v, t = self.run_for(count, 111, 331, -6, start=t)  # 12 Ah out in all
+        self.assertEqual(v["soc_source"], "counted")
+        self.assertAlmostEqual(v["remaining_ah"], 319.0, delta=0.1)
+        self.assertLess(v["soc_percent"], 100)
+
     def test_a_restart_goes_on_from_the_saved_count(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "battery_count.json"
