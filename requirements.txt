@@ -1,0 +1,5 @@
+aiohttp>=3.9
+bleak>=0.22
+victron-ble>=0.9.4
+litime-ble>=0.2.2
+pyserial>=3.5

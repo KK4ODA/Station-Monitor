@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KK4ODA Station Power</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #171b21; --line: #262c35; --text: #e6e9ee; --dim: #8b94a3;
+    --solar: #f2b134; --ac: #4ea1ff; --batt: #3ccf8e; --load: #e5687a; --inv: #b48cff;
+    --warn: #f2b134; --bad: #e5687a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.4 "Segoe UI", system-ui, sans-serif; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 16px 22px 6px; flex-wrap: wrap; }
+  header h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: .02em; }
+  header .meta { color: var(--dim); font-size: 13px; }
+  #alerts { margin: 8px 22px 0; display: flex; flex-direction: column; gap: 6px; }
+  .alert { background: #3a1d23; border: 1px solid var(--bad); border-radius: 8px; padding: 8px 12px; font-size: 14px; }
+  main { padding: 12px 22px 28px; display: grid; gap: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; position: relative; }
+  .card h2 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--dim);
+    text-transform: uppercase; letter-spacing: .08em; display: flex; justify-content: space-between; }
+  .card h2 .age { text-transform: none; letter-spacing: 0; font-weight: 400; }
+  .card.stale { opacity: .55; }
+  .big { font-size: 34px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .big small { font-size: 16px; color: var(--dim); font-weight: 400; margin-left: 3px; }
+  .rows { margin-top: 8px; display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 14px; }
+  .rows span:nth-child(odd) { color: var(--dim); }
+  .rows span:nth-child(even) { text-align: right; font-variant-numeric: tabular-nums; }
+  .pill { display: inline-block; padding: 1px 8px; border-radius: 99px; font-size: 12px;
+    background: #222832; color: var(--text); margin-top: 6px; }
+  .battery { grid-column: span 2; display: grid; grid-template-columns: 150px 1fr; gap: 18px; align-items: center; }
+  @media (max-width: 560px) { .battery { grid-column: span 1; grid-template-columns: 1fr; } }
+  .ring { width: 150px; height: 150px; }
+  .cells { display: flex; gap: 6px; margin-top: 10px; }
+  .cell { flex: 1; background: #20262e; border-radius: 6px; padding: 4px 0; text-align: center; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .wide { grid-column: 1 / -1; }
+  .toolbar { display: flex; gap: 6px; }
+  .toolbar button { background: #222832; color: var(--dim); border: 1px solid var(--line);
+    border-radius: 6px; padding: 3px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+  .toolbar button.on { color: var(--text); border-color: var(--dim); }
+  canvas { width: 100%; display: block; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--dim); margin-top: 4px; flex-wrap: wrap; }
+  .legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+  footer { color: var(--dim); font-size: 12px; padding: 0 22px 20px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>KK4ODA Station Power</h1>
+  <span class="meta" id="updated">Connecting...</span>
+  <span class="meta" id="shutdown"></span>
+</header>
+<div id="alerts"></div>
+
+<main>
+  <section class="card battery" id="c-battery">
+    <svg class="ring" viewBox="0 0 120 120">
+      <circle cx="60" cy="60" r="50" fill="none" stroke="#262c35" stroke-width="12"/>
+      <circle id="soc-arc" cx="60" cy="60" r="50" fill="none" stroke="var(--batt)" stroke-width="12"
+        stroke-linecap="round" stroke-dasharray="0 400" transform="rotate(-90 60 60)"/>
+      <text id="soc-text" x="60" y="62" text-anchor="middle" fill="var(--text)" font-size="26" font-weight="600">--</text>
+      <text x="60" y="82" text-anchor="middle" fill="var(--dim)" font-size="9.5">state of charge</text>
+    </svg>
+    <div>
+      <h2>LiTime 320Ah battery <span class="age" id="age-battery"></span></h2>
+      <div class="big"><span id="b-power">--</span><small>W</small></div>
+      <div class="rows">
+        <span>Voltage</span><span id="b-v">--</span>
+        <span>Current</span><span id="b-a">--</span>
+        <span>Remaining</span><span id="b-ah">--</span>
+        <span>Runtime at this load</span><span id="b-rt">--</span>
+        <span>Cell / BMS temperature</span><span id="b-t">--</span>
+      </div>
+      <div class="cells" id="b-cells"></div>
+    </div>
+  </section>
+
+  <section class="card" id="c-solar">
+    <h2>Solar <span class="age" id="age-solar"></span></h2>
+    <div class="big"><span id="s-w">--</span><small>W</small></div>
+    <div class="rows">
+      <span>Charge current</span><span id="s-a">--</span>
+      <span>Today</span><span id="s-kwh">--</span>
+    </div>
+    <span class="pill" id="s-state">--</span>
+  </section>
+
+  <section class="card" id="c-ac">
+    <h2>AC charger <span class="age" id="age-ac"></span></h2>
+    <div class="big"><span id="a-a">--</span><small>A</small></div>
+    <div class="rows">
+      <span>Output</span><span id="a-v">--</span>
+      <span>Charger temp</span><span id="a-t">--</span>
+    </div>
+    <span class="pill" id="a-state">--</span>
+  </section>
+
+  <section class="card" id="c-load">
+    <h2>Station load</h2>
+    <div class="big"><span id="l-w">--</span><small>W</small></div>
+    <div class="rows">
+      <span>Current</span><span id="l-a">--</span>
+      <span>Charging in</span><span id="l-in">--</span>
+    </div>
+    <span class="pill">radios, PC, inverter</span>
+  </section>
+
+  <section class="card" id="c-inv">
+    <h2>Inverter <span class="age" id="age-inv"></span></h2>
+    <div class="big"><span id="i-va">--</span><small>VA</small></div>
+    <div class="rows">
+      <span>AC output</span><span id="i-v">--</span>
+      <span>DC input</span><span id="i-dc">--</span>
+    </div>
+    <span class="pill" id="i-state">--</span>
+  </section>
+
+  <section class="card wide">
+    <h2>History
+      <span class="toolbar" id="range">
+        <button data-h="6">6 h</button><button data-h="24" class="on">24 h</button>
+        <button data-h="72">3 d</button><button data-h="168">7 d</button><button data-h="720">30 d</button>
+      </span>
+    </h2>
+    <canvas id="ch-power" height="220"></canvas>
+    <div class="legend"><span><i style="background:var(--solar)"></i>Solar W</span>
+      <span><i style="background:var(--ac)"></i>AC charger W</span>
+      <span><i style="background:var(--load)"></i>Station load W</span></div>
+    <canvas id="ch-soc" height="150" style="margin-top:14px"></canvas>
+    <div class="legend"><span><i style="background:var(--batt)"></i>State of charge %</span>
+      <span><i style="background:var(--dim)"></i>Battery V (right axis)</span></div>
+  </section>
+
+  <section class="card wide">
+    <h2>Daily summary, last 14 days</h2>
+    <canvas id="ch-daily" height="170"></canvas>
+    <div class="legend"><span><i style="background:var(--solar)"></i>Solar kWh</span>
+      <span><i style="background:var(--batt)"></i>Lowest state of charge % (right axis)</span></div>
+  </section>
+</main>
+<footer>Data from Victron Instant Readout and the LiTime BMS over Bluetooth. Page refreshes every 3 s; history every 60 s.</footer>
+
+<script>
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const fmt = (v, d = 1, u = "") => (v === null || v === undefined || Number.isNaN(v)) ? "--" : Number(v).toFixed(d) + (u ? " " + u : "");
+const nice = s => s ? String(s).replace(/_/g, " ") : "--";
+let hours = 24;
+
+function byRole(devs, role) {
+  return Object.values(devs).find(d => d.role === role) || null;
+}
+function ageText(d) {
+  if (!d || d.age_s === null) return "no data";
+  if (d.age_s < 60) return Math.round(d.age_s) + " s ago";
+  return Math.round(d.age_s / 60) + " min ago";
+}
+function markStale(cardId, d, ageId) {
+  $(cardId).classList.toggle("stale", !d || d.age_s === null || d.age_s > 120);
+  if (ageId) $(ageId).textContent = ageText(d);
+}
+
+async function refreshState() {
+  try {
+    const s = await (await fetch("/api/state")).json();
+    const D = s.devices, x = s.derived || {};
+    const b = byRole(D, "battery"), so = byRole(D, "solar"), ac = byRole(D, "ac_charger"), inv = byRole(D, "inverter");
+    markStale("c-battery", b, "age-battery"); markStale("c-solar", so, "age-solar");
+    markStale("c-ac", ac, "age-ac"); markStale("c-inv", inv, "age-inv");
+
+    if (b) {
+      const v = b.values, soc = v.soc_percent ?? 0;
+      const L = 2 * Math.PI * 50;
+      $("soc-arc").setAttribute("stroke-dasharray", `${L * soc / 100} ${L}`);
+      $("soc-arc").setAttribute("stroke", soc <= 20 ? css("--bad") : soc <= 40 ? css("--warn") : css("--batt"));
+      $("soc-text").textContent = Math.round(soc) + "%";
+      $("b-power").textContent = fmt(v.power_w, 0);
+      $("b-v").textContent = fmt(v.voltage_v, 2, "V");
+      $("b-a").textContent = (v.current_a > 0 ? "+" : "") + fmt(v.current_a, 1, "A") + (v.current_a > 0.1 ? "  charging" : v.current_a < -0.1 ? "  discharging" : "");
+      $("b-ah").textContent = fmt(v.remaining_ah, 0) + " / " + fmt(v.capacity_ah, 0, "Ah");
+      $("b-rt").textContent = x.runtime_h ? fmt(x.runtime_h, 1, "h") : "charging or idle";
+      $("b-t").textContent = fmt(v.cell_temp_c, 0, "°C") + " / " + fmt(v.bms_temp_c, 0, "°C");
+      $("b-cells").innerHTML = (v.cell_volts_v || []).map((c, i) => `<div class="cell">C${i + 1}<br>${c.toFixed(3)}</div>`).join("")
+        + (x.cell_spread_v !== undefined ? `<div class="cell">Spread<br>${Math.round(x.cell_spread_v * 1000)} mV</div>` : "");
+    }
+    if (so) {
+      const v = so.values;
+      $("s-w").textContent = fmt(v.solar_power, 0);
+      $("s-a").textContent = fmt(v.battery_charging_current, 1, "A");
+      $("s-kwh").textContent = fmt(v.yield_today, 2, "kWh");
+      $("s-state").textContent = nice(v.charge_state) + (v.charger_error && v.charger_error !== "no_error" ? " | " + nice(v.charger_error) : "");
+    }
+    if (ac) {
+      const v = ac.values;
+      $("a-a").textContent = fmt(v.output_current1, 1);
+      $("a-v").textContent = fmt(v.output_voltage1, 2, "V");
+      $("a-t").textContent = fmt(v.temperature, 0, "°C");
+      $("a-state").textContent = nice(v.charge_state);
+    }
+    if (inv) {
+      const v = inv.values;
+      $("i-va").textContent = fmt(v.ac_apparent_power, 0);
+      $("i-v").textContent = fmt(v.ac_voltage, 1, "V") + ", " + fmt(v.ac_current, 1, "A");
+      $("i-dc").textContent = fmt(v.battery_voltage, 2, "V");
+      $("i-state").textContent = nice(v.device_state) + (v.alarm ? " | alarm " + v.alarm : "");
+    } else {
+      $("i-state").textContent = "not configured";
+    }
+    $("l-w").textContent = fmt(x.load_w, 0);
+    $("l-a").textContent = fmt(x.load_a, 1, "A");
+    $("l-in").textContent = fmt(x.charge_in_w, 0, "W");
+
+    $("alerts").innerHTML = Object.values(s.alerts || {}).map(m => `<div class="alert">${m}</div>`).join("");
+    $("updated").textContent = "Updated " + new Date(s.now * 1000).toLocaleTimeString();
+    $("shutdown").textContent = "Auto shutdown: " + s.shutdown;
+  } catch (e) {
+    $("updated").textContent = "Monitor not responding";
+  }
+}
+
+// ---------- small canvas chart helper ----------
+function setup(canvas) {
+  const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.getAttribute("height") * 1;
+  canvas.width = w * dpr; canvas.height = h * dpr; canvas.style.height = h + "px";
+  const ctx = canvas.getContext("2d"); ctx.scale(dpr, dpr);
+  return { ctx, w, h };
+}
+function niceMax(v) { if (v <= 0) return 1; const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p; return 10 * p; }
+
+function lineChart(canvas, t, series, opts = {}) {
+  const { ctx, w, h } = setup(canvas);
+  const pad = { l: 44, r: opts.right ? 44 : 12, t: 8, b: 22 };
+  const iw = w - pad.l - pad.r, ih = h - pad.t - pad.b;
+  ctx.font = "11px Segoe UI, system-ui"; ctx.fillStyle = css("--dim"); ctx.strokeStyle = css("--line"); ctx.lineWidth = 1;
+  if (!t.length) { ctx.fillText("No history yet", pad.l, pad.t + 20); return; }
+  const t0 = t[0], t1 = t[t.length - 1] || t0 + 1;
+  const X = ts => pad.l + (ts - t0) / Math.max(1, t1 - t0) * iw;
+  const left = series.filter(s => !s.right), right = series.filter(s => s.right);
+  const lmax = opts.lmax ?? niceMax(Math.max(1, ...left.flatMap(s => s.v.filter(v => v != null)))), lmin = opts.lmin ?? 0;
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.t + ih - i / 4 * ih;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+    ctx.textAlign = "right"; ctx.fillText(Math.round(lmin + (lmax - lmin) * i / 4), pad.l - 6, y + 4);
+    if (opts.right) { ctx.textAlign = "left"; ctx.fillText((opts.rmin + (opts.rmax - opts.rmin) * i / 4).toFixed(2), w - pad.r + 6, y + 4); }
+  }
+  const span = t1 - t0, ticks = w < 520 ? 3 : 6;
+  ctx.textAlign = "center";
+  for (let i = 0; i <= ticks; i++) {
+    const ts = t0 + span * i / ticks, d = new Date(ts * 1000);
+    const lab = span > 2 * 86400 ? d.toLocaleDateString([], { month: "numeric", day: "numeric" }) + " " + d.getHours() + "h"
+                                 : d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    ctx.textAlign = i === 0 ? "left" : i === ticks ? "right" : "center";
+    ctx.fillText(lab, X(ts), h - 6);
+  }
+  for (const s of series) {
+    const [mn, mx] = s.right ? [opts.rmin, opts.rmax] : [lmin, lmax];
+    const Y = v => pad.t + ih - (v - mn) / (mx - mn) * ih;
+    ctx.strokeStyle = s.color; ctx.lineWidth = s.width || 1.8; ctx.beginPath();
+    let pen = false;
+    for (let i = 0; i < t.length; i++) {
+      const v = s.v[i];
+      if (v == null || (i > 0 && t[i] - t[i - 1] > opts.gap)) { pen = false; if (v == null) continue; }
+      const x = X(t[i]), y = Y(Math.max(mn, Math.min(mx, v)));
+      pen ? ctx.lineTo(x, y) : ctx.moveTo(x, y); pen = true;
+    }
+    ctx.stroke();
+  }
+}
+
+function barChart(canvas, rows) {
+  const { ctx, w, h } = setup(canvas);
+  const pad = { l: 44, r: 44, t: 8, b: 22 }, iw = w - pad.l - pad.r, ih = h - pad.t - pad.b;
+  ctx.font = "11px Segoe UI, system-ui"; ctx.fillStyle = css("--dim"); ctx.strokeStyle = css("--line");
+  if (!rows.length) { ctx.fillText("No history yet", pad.l, 30); return; }
+  const kmax = niceMax(Math.max(0.2, ...rows.map(r => r.solar_kwh || 0)));
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.t + ih - i / 4 * ih;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+    ctx.textAlign = "right"; ctx.fillText((kmax * i / 4).toFixed(2), pad.l - 6, y + 4);
+    ctx.textAlign = "left"; ctx.fillText(25 * i, w - pad.r + 6, y + 4);
+  }
+  const bw = iw / rows.length;
+  rows.forEach((r, i) => {
+    const x = pad.l + i * bw, bh = (r.solar_kwh || 0) / kmax * ih;
+    ctx.fillStyle = css("--solar"); ctx.fillRect(x + bw * 0.2, pad.t + ih - bh, bw * 0.6, bh);
+    ctx.fillStyle = css("--dim"); ctx.textAlign = "center";
+    if (bw >= 36 || (rows.length - 1 - i) % 2 === 0)
+      ctx.fillText(r.day.slice(5).replace("-", "/"), x + bw / 2, h - 6);
+  });
+  ctx.strokeStyle = css("--batt"); ctx.lineWidth = 2; ctx.beginPath();
+  rows.forEach((r, i) => {
+    if (r.soc_min == null) return;
+    const x = pad.l + i * bw + bw / 2, y = pad.t + ih - r.soc_min / 100 * ih;
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.stroke();
+  rows.forEach((r, i) => { if (r.soc_min == null) return;
+    ctx.fillStyle = css("--batt"); ctx.beginPath(); ctx.arc(pad.l + i * bw + bw / 2, pad.t + ih - r.soc_min / 100 * ih, 3, 0, 7); ctx.fill(); });
+}
+
+async function refreshHistory() {
+  try {
+    const H = await (await fetch("/api/history?hours=" + hours)).json();
+    const vbatt = H.batt_v.filter(v => v != null);
+    const acW = H.ac_a.map((a, i) => a == null || H.batt_v[i] == null ? null : a * H.batt_v[i]);
+    const gap = Math.max(600, hours * 3600 / 200);
+    lineChart($("ch-power"), H.ts, [
+      { v: H.solar_w, color: css("--solar") }, { v: acW, color: css("--ac") }, { v: H.load_w, color: css("--load") }], { gap });
+    const rmin = vbatt.length ? Math.floor(Math.min(...vbatt) * 2) / 2 : 12, rmax = vbatt.length ? Math.ceil(Math.max(...vbatt) * 2) / 2 : 15;
+    lineChart($("ch-soc"), H.ts, [
+      { v: H.soc, color: css("--batt"), width: 2.2 }, { v: H.batt_v, color: css("--dim"), right: true, width: 1.2 }],
+      { lmin: 0, lmax: 100, right: true, rmin, rmax: Math.max(rmax, rmin + 0.5), gap });
+    const daily = await (await fetch("/api/daily?days=14")).json();
+    barChart($("ch-daily"), daily);
+  } catch (e) { /* keep last charts */ }
+}
+
+$("range").addEventListener("click", e => {
+  const h = e.target.dataset.h; if (!h) return;
+  hours = +h; document.querySelectorAll("#range button").forEach(b => b.classList.toggle("on", b === e.target));
+  refreshHistory();
+});
+window.addEventListener("resize", refreshHistory);
+refreshState(); refreshHistory();
+setInterval(refreshState, 3000);
+setInterval(refreshHistory, 60000);
+</script>
+</body>
+</html>

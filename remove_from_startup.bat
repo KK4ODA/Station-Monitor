@@ -1,0 +1,4 @@
+@echo off
+schtasks /end /tn "KK4ODA Station Monitor" >nul 2>nul
+schtasks /delete /tn "KK4ODA Station Monitor" /f
+pause

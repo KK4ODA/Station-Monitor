@@ -1,0 +1,10 @@
+# Made on the station PC, never committed
+.venv/
+__pycache__/
+*.pyc
+station_history.db
+demo_history.db
+*.log
+*.log.*
+_update/
+dist/

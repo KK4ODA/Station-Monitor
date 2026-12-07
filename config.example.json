@@ -1,0 +1,36 @@
+{
+  "_readme": "Copy this file to config.json and fill in the addresses and keys. Run 'discover.bat' to find addresses.",
+
+  "listen_host": "0.0.0.0",
+  "listen_port": 8080,
+
+  "victron_devices": [
+    { "name": "SmartSolar MPPT 100/30", "address": "AA:BB:CC:DD:EE:01", "key": "00000000000000000000000000000000" },
+    { "name": "Blue Smart IP22 12/15",  "address": "AA:BB:CC:DD:EE:02", "key": "00000000000000000000000000000000" },
+    { "name": "Phoenix Inverter",       "address": "AA:BB:CC:DD:EE:03", "key": "00000000000000000000000000000000" }
+  ],
+
+  "litime_battery": { "address": "AA:BB:CC:DD:EE:04", "poll_seconds": 10 },
+
+  "vedirect_inverter": { "enabled": false, "com_port": "COM3" },
+
+  "history_interval_seconds": 60,
+  "history_keep_days": 400,
+
+  "alerts": {
+    "ntfy_topic": "",
+    "low_soc_percent": 30,
+    "cold_battery_c": 3,
+    "cell_spread_v": 0.08,
+    "stale_minutes": 5,
+    "repeat_minutes": 60
+  },
+
+  "shutdown": {
+    "enabled": true,
+    "dry_run": true,
+    "soc_percent": 15,
+    "max_voltage": 13.1,
+    "confirm_seconds": 120
+  }
+}
