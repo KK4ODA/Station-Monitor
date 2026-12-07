@@ -1,6 +1,7 @@
 @echo off
-rem Runs the monitor in this window so you can watch the log. Close the window to stop it.
+rem Runs the monitor in this window so you can watch the log, and opens the dashboard.
+rem Close the window to stop it. If the startup task already runs it, this window
+rem says so and opens that copy's dashboard.
 cd /d "%~dp0"
-start "" http://localhost:8080
-.venv\Scripts\python.exe station_monitor.py
+.venv\Scripts\python.exe station_monitor.py start --open
 pause

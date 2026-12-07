@@ -7,14 +7,21 @@ Reads, over Bluetooth on a Windows 11 PC:
   * Victron inverter                     (Instant Readout, or a VE.Direct USB cable)
   * LiTime 12V 320Ah Mini battery        (LiTime BMS over a Bluetooth connection)
 
-It serves a live dashboard at http://localhost:8080, keeps a history in
+It serves a live dashboard at http://localhost:8642, keeps a history in
 SQLite, sends optional phone alerts through ntfy.sh, and can shut the PC
-down cleanly when the battery runs low.
+down cleanly when the battery runs low. It checks GitHub for new versions
+and installs one when asked.
 
 Usage:
-  python station_monitor.py            run the monitor (reads config.json)
+  python station_monitor.py            run the monitor, restarted if it stops
+                                       and updated in place (reads config.json)
+  python station_monitor.py run        run the monitor alone, with no restarts
   python station_monitor.py discover   list nearby Victron and LiTime devices
   python station_monitor.py demo       run with simulated data (no Bluetooth)
+  python station_monitor.py update     check for a new version and install it
+  python station_monitor.py version    print the version
+  python station_monitor.py url        print the dashboard's address
+Add --open to open the dashboard in the browser once it is up.
 """
 
 from __future__ import annotations
@@ -25,12 +32,15 @@ import json
 import logging
 import logging.handlers
 import math
+import os
 import random
+import re
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -38,7 +48,9 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Optional
 
-from aiohttp import web
+import updater
+
+VERSION = "1.1.0"
 
 HERE = Path(__file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
@@ -48,9 +60,18 @@ DASHBOARD_PATH = HERE / "dashboard.html"
 
 log = logging.getLogger("station")
 
+# 8080 was the first default; Graywolf APRS and Pat use it too.
+DEFAULT_PORT = 8642
+OLD_DEFAULT_PORT = 8080
+CONFIG_VERSION = 2
+
+# The supervisor sets this for the monitor it runs; only then can the
+# dashboard install an update (the supervisor finishes the job).
+SUPERVISED_ENV = "STATION_MONITOR_SUPERVISED"
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "listen_host": "0.0.0.0",
-    "listen_port": 8080,
+    "listen_port": DEFAULT_PORT,
     "victron_devices": [],
     "litime_battery": {"address": "", "poll_seconds": 10},
     "vedirect_inverter": {"enabled": False, "com_port": "COM3"},
@@ -71,6 +92,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "max_voltage": 13.1,
         "confirm_seconds": 120,
     },
+    "updates": {"check": True},
 }
 
 
@@ -92,9 +114,49 @@ def load_config() -> dict:
     if not CONFIG_PATH.exists():
         log.warning("config.json not found; using defaults (no devices configured)")
         return dict(DEFAULT_CONFIG)
-    with CONFIG_PATH.open("r", encoding="utf-8") as f:
+    for line in migrate_config(CONFIG_PATH):
+        log.info("config.json: %s", line)
+    with CONFIG_PATH.open("r", encoding="utf-8-sig") as f:  # Notepad may add a BOM
         user = json.load(f)
     return deep_merge(DEFAULT_CONFIG, user)
+
+
+def migrate_config(path: Path) -> list[str]:
+    """Bring a config.json written for an earlier version up to date, once.
+
+    Edits the text in place, so the file keeps its layout. Version 2 moves
+    the dashboard off 8080, the first default, which Graywolf APRS uses.
+    A port chosen later, 8080 included, is left alone: config_version marks
+    the file as done.
+    """
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+        data = json.loads(text)
+    except (OSError, ValueError):
+        return []  # load_config reports a broken file
+    if not isinstance(data, dict) or data.get("config_version", 1) >= CONFIG_VERSION:
+        return []
+    notes = []
+    if data.get("listen_port") == OLD_DEFAULT_PORT:
+        text = re.sub(r'("listen_port"\s*:\s*)8080\b', rf"\g<1>{DEFAULT_PORT}", text, count=1)
+        notes.append(f"dashboard moved from port {OLD_DEFAULT_PORT} to {DEFAULT_PORT}")
+    text = re.sub(r"^(\s*)\{", rf'\1{{\n  "config_version": {CONFIG_VERSION},', text, count=1)
+    try:
+        updated = json.loads(text)
+    except ValueError:  # an unusual layout; write it plainly instead
+        data["config_version"] = CONFIG_VERSION
+        if data.get("listen_port") == OLD_DEFAULT_PORT:
+            data["listen_port"] = DEFAULT_PORT
+        updated, text = data, json.dumps(data, indent=2) + "\n"
+    if updated.get("config_version") != CONFIG_VERSION:
+        return []
+    backup = path.with_name(path.name + ".v1")
+    if not backup.exists():
+        backup.write_bytes(path.read_bytes())
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+    return notes + [f"brought up to config_version {CONFIG_VERSION}; the old file is {backup.name}"]
 
 
 # --------------------------------------------------------------------------
@@ -254,6 +316,7 @@ async def run_victron(cfg: dict, state: State) -> None:
         state.update(addr, role, names[addr], values, rssi=adv.rssi)
 
     while True:
+        scanner = None
         try:
             scanner = BleakScanner(detection_callback=on_adv)
             await scanner.start()
@@ -261,6 +324,11 @@ async def run_victron(cfg: dict, state: State) -> None:
             while True:
                 await asyncio.sleep(60)
         except asyncio.CancelledError:
+            if scanner is not None:
+                try:
+                    await scanner.stop()
+                except Exception:
+                    pass
             raise
         except Exception as e:
             log.error("Victron scanner error: %s; restarting in 15 s", e)
@@ -642,17 +710,132 @@ async def run_watchdog(cfg: dict, state: State, demo: bool) -> None:
 
 
 # --------------------------------------------------------------------------
+# Updates from GitHub releases
+# --------------------------------------------------------------------------
+
+CHECK_EVERY_S = 6 * 3600
+RESULT_SHOWN_S = 24 * 3600
+
+
+class Updates:
+    """What the dashboard says about new versions, and getting one ready.
+
+    The monitor downloads and checks a release, unpacks it beside the
+    installed files, and exits with updater.EXIT_UPDATE. Its supervisor then
+    installs it, starts the new version, and puts the old one back if the
+    new one stops within a minute and a half.
+    """
+
+    def __init__(self, cfg: dict, demo: bool) -> None:
+        self.auto_check = bool(cfg["updates"].get("check", True)) and not demo
+        self.supervised = os.environ.get(SUPERVISED_ENV) == "1" and not demo
+        self.latest: Optional[updater.Release] = None
+        self.checked: Optional[float] = None
+        self.check_error = ""
+        self.status = ""   # what an install is doing now
+        self.error = ""    # why the last install stopped short
+        self.busy = False
+        self.request_exit = lambda code: None
+
+    def available(self) -> bool:
+        return bool(self.latest and updater.is_newer(self.latest.version, VERSION))
+
+    def snapshot(self) -> dict:
+        last = updater.read_result(HERE)
+        if last and time.time() - float(last.get("at") or 0) > RESULT_SHOWN_S:
+            last = None
+        return {
+            "current": VERSION,
+            "latest": self.latest.version if self.latest else None,
+            "available": self.available(),
+            "page": self.latest.page_url if self.latest else None,
+            "checked": self.checked,
+            "check_error": self.check_error,
+            "can_install": self.supervised,
+            "status": self.status,
+            "error": self.error,
+            "last": last,
+        }
+
+    async def check(self) -> None:
+        try:
+            self.latest = await asyncio.to_thread(updater.latest_release)
+            self.check_error = ""
+            if self.available():
+                log.info("Version %s is available (this is %s)", self.latest.version, VERSION)
+        except Exception as e:  # offline, GitHub busy, ...
+            self.check_error = str(e) or type(e).__name__
+            log.info("Could not check for updates: %s", self.check_error)
+        self.checked = time.time()
+
+    async def run(self) -> None:
+        if not self.auto_check:
+            return
+        await asyncio.sleep(20)
+        while True:
+            await self.check()
+            await asyncio.sleep(CHECK_EVERY_S)
+
+    def refusal(self) -> Optional[str]:
+        if not self.supervised:
+            return ("this monitor was started on its own; close it, then run update.bat "
+                    "or start it with run_monitor.bat")
+        if self.busy:
+            return "an update is already under way"
+        if not self.available():
+            return "no newer version is known; check for updates first"
+        return None
+
+    async def install(self) -> None:
+        release = self.latest
+        assert release is not None
+        self.busy, self.error, self.status = True, "", "downloading"
+
+        def progress(got: int, size: int) -> None:
+            if size:
+                self.status = f"downloading {100 * got // size}%"
+
+        try:
+            path = await asyncio.to_thread(
+                updater.download, release, HERE / updater.UPDATE_DIR, progress)
+            self.status = "checking the download"
+            await asyncio.to_thread(updater.stage, path, HERE, release.version)
+            path.unlink(missing_ok=True)
+        except Exception as e:
+            self.busy, self.status = False, ""
+            self.error = f"could not get {release.version}: {e}"
+            log.error("Update: %s", self.error)
+            return
+        self.status = "restarting"
+        updater.note(HERE, f"{release.version} downloaded and checked; restarting to install it")
+        await asyncio.sleep(2)  # the page sees "restarting" before the monitor goes
+        self.request_exit(updater.EXIT_UPDATE)
+
+
+# --------------------------------------------------------------------------
 # Web server
 # --------------------------------------------------------------------------
 
-def make_app(state: State, db: History) -> web.Application:
+def make_app(state: State, db: History, updates: Updates) -> "web.Application":
+    from aiohttp import web
+
     app = web.Application()
+    background: set[asyncio.Task] = set()
+
+    def from_page(request) -> bool:
+        # The dashboard sends this header. A page on another site cannot
+        # send it without the browser asking first, which this server
+        # refuses, so no other site can start an update.
+        return request.headers.get("X-Station-Monitor") == "1"
 
     async def index(_):
-        return web.FileResponse(DASHBOARD_PATH)
+        return web.FileResponse(DASHBOARD_PATH, headers={"Cache-Control": "no-cache"})
 
     async def api_state(_):
-        return web.json_response(state.snapshot())
+        snap = state.snapshot()
+        snap["version"] = VERSION
+        snap["update"] = updates.snapshot()
+        return web.json_response(snap)
 
     async def api_history(request):
         hours = min(24 * 31, max(1.0, float(request.query.get("hours", 24))))
@@ -662,11 +845,93 @@ def make_app(state: State, db: History) -> web.Application:
         days = min(400, max(1, int(request.query.get("days", 14))))
         return web.json_response(await asyncio.to_thread(db.daily, days))
 
+    async def api_update_check(request):
+        if not from_page(request):
+            return web.json_response({"error": "missing X-Station-Monitor header"}, status=403)
+        await updates.check()
+        return web.json_response(updates.snapshot())
+
+    async def api_update_install(request):
+        if not from_page(request):
+            return web.json_response({"error": "missing X-Station-Monitor header"}, status=403)
+        why = updates.refusal()
+        if why:
+            return web.json_response({"error": why}, status=409)
+        updates.busy = True
+        task = asyncio.create_task(updates.install())
+        background.add(task)
+        task.add_done_callback(background.discard)
+        return web.json_response(updates.snapshot(), status=202)
+
+    async def api_update_dismiss(request):
+        if not from_page(request):
+            return web.json_response({"error": "missing X-Station-Monitor header"}, status=403)
+        updater.dismiss_result(HERE)
+        return web.json_response(updates.snapshot())
+
     app.router.add_get("/", index)
     app.router.add_get("/api/state", api_state)
     app.router.add_get("/api/history", api_history)
     app.router.add_get("/api/daily", api_daily)
+    app.router.add_post("/api/update/check", api_update_check)
+    app.router.add_post("/api/update/install", api_update_install)
+    app.router.add_post("/api/update/dismiss", api_update_dismiss)
     return app
+
+
+def local_host(cfg: dict) -> str:
+    host = str(cfg.get("listen_host") or "")
+    return "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+
+
+def monitor_state(host: str, port: int, timeout: float = 3) -> Optional[dict]:
+    """/api/state from a monitor answering at host:port, or None."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/api/state", timeout=timeout) as r:
+            data = json.load(r)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) and "devices" in data else None
+
+
+def open_dashboard(port: int) -> None:
+    import webbrowser
+    webbrowser.open(f"http://localhost:{port}")
+
+
+async def start_dashboard(runner, cfg: dict, open_browser: bool,
+                          quiet: bool = False) -> Optional[bool]:
+    """Serve the dashboard. True when serving, False when another program
+    holds the port, None when another copy of the monitor does."""
+    from aiohttp import web
+
+    port = int(cfg["listen_port"])
+    site = web.TCPSite(runner, cfg["listen_host"], port)
+    try:
+        await site.start()
+    except OSError as e:
+        await site.stop()
+        other = await asyncio.to_thread(monitor_state, local_host(cfg), port)
+        if other is not None:
+            log.critical("The monitor (version %s) is already running at http://localhost:%s; "
+                         "this copy stops.", other.get("version", "1.0.0"), port)
+            if open_browser:
+                open_dashboard(port)
+            return None
+        if not quiet:
+            log.error("Port %s is in use by another program (%s). The monitor keeps watching "
+                      "the battery without its dashboard and tries the port again every "
+                      "minute. Set \"listen_port\" in config.json to a free port.", port, e)
+        return False
+    log.info("Dashboard at http://localhost:%s", port)
+    if open_browser:
+        open_dashboard(port)
+    return True
+
+
+async def retry_dashboard(runner, cfg: dict) -> None:
+    while not await start_dashboard(runner, cfg, False, quiet=True):
+        await asyncio.sleep(60)
 
 
 # --------------------------------------------------------------------------
@@ -721,7 +986,9 @@ def setup_logging() -> None:
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
-async def main(mode: str) -> None:
+async def main(mode: str, open_browser: bool = False) -> int:
+    from aiohttp import web
+
     cfg = load_config()
     state = State()
     demo = mode == "demo"
@@ -731,21 +998,31 @@ async def main(mode: str) -> None:
     if demo:
         seed_demo_history(db)
 
-    runner = web.AppRunner(make_app(state, db))
+    stopping = asyncio.Event()
+    exit_code = 0
+
+    def request_exit(code: int) -> None:
+        nonlocal exit_code
+        exit_code = code
+        stopping.set()
+
+    updates = Updates(cfg, demo)
+    updates.request_exit = request_exit
+
+    runner = web.AppRunner(make_app(state, db, updates), shutdown_timeout=5)
     await runner.setup()
-    site = web.TCPSite(runner, cfg["listen_host"], int(cfg["listen_port"]))
-    try:
-        await site.start()
-    except OSError as e:
-        log.critical("Port %s is in use (is the monitor already running?): %s",
-                     cfg["listen_port"], e)
-        return
-    log.info("Dashboard at http://localhost:%s", cfg["listen_port"])
+    serving = await start_dashboard(runner, cfg, open_browser)
+    if serving is None:
+        await runner.cleanup()
+        return updater.EXIT_ALREADY_RUNNING
 
     tasks = [
         asyncio.create_task(run_history(cfg, state, db)),
         asyncio.create_task(run_watchdog(cfg, state, demo)),
+        asyncio.create_task(updates.run()),
     ]
+    if not serving:
+        tasks.append(asyncio.create_task(retry_dashboard(runner, cfg)))
     if demo:
         tasks.append(asyncio.create_task(run_demo(state)))
     else:
@@ -753,18 +1030,251 @@ async def main(mode: str) -> None:
         tasks.append(asyncio.create_task(run_litime(cfg, state)))
         if cfg["vedirect_inverter"]["enabled"]:
             threading.Thread(target=vedirect_thread, args=(cfg, state), daemon=True).start()
-    await asyncio.gather(*tasks)
+
+    # Run until asked to stop or until a task fails. A reader with nothing
+    # configured returns at once; that is not a failure.
+    stop_wait = asyncio.create_task(stopping.wait())
+    pending: set[asyncio.Task] = set(tasks) | {stop_wait}
+    try:
+        while True:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            if stop_wait in done:
+                break
+            failed = [t for t in done if not t.cancelled() and t.exception()]
+            if failed:
+                log.error("A part of the monitor failed; stopping so it can be started again",
+                          exc_info=failed[0].exception())
+                exit_code = 1
+                break
+    finally:
+        for t in pending:
+            t.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        await runner.cleanup()
+    return exit_code
+
+
+def run_monitor(mode: str, open_browser: bool) -> int:
+    setup_logging()
+    log.info("Station Monitor %s starting%s", VERSION, " (demo)" if mode == "demo" else "")
+    try:
+        return asyncio.run(main(mode, open_browser))
+    except KeyboardInterrupt:
+        return 0
+    except Exception:
+        log.exception("The monitor stopped on an error")
+        return 1
+
+
+# --------------------------------------------------------------------------
+# Supervisor: keeps the monitor running and installs updates
+# --------------------------------------------------------------------------
+
+RESTART_DELAYS_S = (10, 30, 60, 120, 300)
+UPDATE_TRIAL_S = 90  # a new version that stops this soon is rolled back
+
+
+def supervise(open_browser: bool) -> int:
+    """Run the monitor as a child process and start it again if it stops.
+
+    This is what the startup task and run_monitor.bat run. Between runs it
+    installs an update the monitor staged; its own code stays loaded until
+    it is started again, so what it does between runs is kept simple.
+    """
+    updater.trim_log(HERE)
+    env = dict(os.environ)
+    env[SUPERVISED_ENV] = "1"
+    first, failures, trial = True, 0, False
+    while True:
+        cmd = [sys.executable, str(HERE / "station_monitor.py"), "run"]
+        if first and open_browser:
+            cmd.append("--open")
+        first = False
+        started = time.monotonic()
+        child = subprocess.Popen(cmd, cwd=HERE, env=env)
+        try:
+            while True:
+                try:
+                    code = child.wait(timeout=1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except KeyboardInterrupt:
+            try:
+                child.wait(timeout=15)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                child.kill()
+            return 0
+        ran = time.monotonic() - started
+
+        if code == updater.EXIT_UPDATE:
+            updater.note(HERE, "the monitor stopped to be updated")
+            trial = updater.run_staged_apply(HERE)
+            failures = 0
+            continue
+        if trial and code not in (0, updater.EXIT_ALREADY_RUNNING) and ran < UPDATE_TRIAL_S:
+            updater.rollback(HERE, f"stopped {ran:.0f} s after it started (exit code {code})")
+            trial = False
+            continue
+        trial = False
+        if code == updater.EXIT_ALREADY_RUNNING:
+            updater.note(HERE, "another copy of the monitor is running; this one stops")
+            return code
+        if code == 0:
+            return 0
+        failures = failures + 1 if ran < 600 else 1
+        delay = RESTART_DELAYS_S[min(failures, len(RESTART_DELAYS_S)) - 1]
+        updater.note(HERE, f"the monitor stopped (exit code {code}) after {ran:.0f} s; "
+                           f"starting it again in {delay} s")
+        time.sleep(delay)
+
+
+# --------------------------------------------------------------------------
+# update.bat: check for a new version and install it
+# --------------------------------------------------------------------------
+
+def _post(host: str, port: int, path: str) -> tuple[int, dict]:
+    req = urllib.request.Request(f"http://{host}:{port}{path}", data=b"", method="POST",
+                                 headers={"X-Station-Monitor": "1"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.load(e)
+        except ValueError:
+            return e.code, {}
+
+
+def startup_task_exists() -> bool:
+    if os.name != "nt":
+        return False
+    done = subprocess.run(["schtasks", "/query", "/tn", STARTUP_TASK],
+                          capture_output=True, creationflags=updater._no_window())
+    return done.returncode == 0
+
+
+def update_command(assume_yes: bool) -> int:
+    cfg = load_config()
+    host, port = local_host(cfg), int(cfg["listen_port"])
+    print(f"Station Monitor {VERSION} in {HERE}")
+    running = monitor_state(host, port)
+    if running is not None and "update" not in running:
+        print("A monitor from before updates were built in is running. Close it "
+              "(remove_from_startup.bat ends it), then run update.bat again.")
+        return 1
+
+    print("Checking GitHub for a newer version...")
+    try:
+        release = updater.latest_release()
+    except Exception as e:
+        print(f"Could not reach GitHub: {e}")
+        return 1
+    current = running["version"] if running else VERSION
+    if release is None or not updater.is_newer(release.version, current):
+        print(f"This is the newest version ({current}).")
+        return 0
+    print(f"Version {release.version} is available. What is new: {release.page_url}")
+    if not assume_yes:
+        try:
+            answer = input("Install it now? [Y/n] ").strip().lower()
+        except EOFError:
+            answer = "n"
+        if answer not in ("", "y", "yes"):
+            return 0
+
+    if running is not None:
+        return update_running_monitor(host, port, release.version)
+
+    def progress(got: int, size: int) -> None:
+        if size:
+            print(f"\rDownloading {100 * got // size}%", end="", flush=True)
+
+    try:
+        path = updater.download(release, HERE / updater.UPDATE_DIR, progress)
+        print()
+        updater.stage(path, HERE, release.version)
+        path.unlink(missing_ok=True)
+    except Exception as e:
+        print(f"\nCould not get {release.version}: {e}")
+        return 1
+    if not updater.run_staged_apply(HERE, echo=True):
+        result = updater.read_result(HERE) or {}
+        print(f"The update did not install: {result.get('message', 'see update.log')}")
+        return 1
+    if startup_task_exists():
+        subprocess.run(["schtasks", "/run", "/tn", STARTUP_TASK], capture_output=True)
+        print(f"Updated to {release.version}. The monitor is starting: http://localhost:{port}")
+    else:
+        print(f"Updated to {release.version}. Start it with run_monitor.bat.")
+    return 0
+
+
+def update_running_monitor(host: str, port: int, version: str) -> int:
+    status, body = _post(host, port, "/api/update/check")
+    status, body = _post(host, port, "/api/update/install")
+    if status != 202:
+        print(f"The monitor did not start the update: {body.get('error', status)}")
+        return 1
+    print("The running monitor is downloading the update; it restarts by itself.")
+    said = ""
+    deadline = time.time() + 600
+    while time.time() < deadline:
+        time.sleep(2)
+        state = monitor_state(host, port)
+        if state is None:
+            line = "restarting..."
+        else:
+            u = state.get("update") or {}
+            if state.get("version") == version:
+                print(f"Updated to {version}. The monitor is running again: "
+                      f"http://localhost:{port}")
+                return 0
+            if u.get("error"):
+                print(f"The update stopped: {u['error']}")
+                return 1
+            last = u.get("last") or {}
+            if last.get("to") == version and not last.get("ok"):
+                print(f"The update did not install: {last.get('message')}")
+                return 1
+            line = u.get("status") or "waiting..."
+        if line != said:
+            print(line)
+            said = line
+    print("The monitor has not come back with the new version after 10 minutes; "
+          "see update.log and station_monitor.log.")
+    return 1
+
+
+STARTUP_TASK = "KK4ODA Station Monitor"
+
+
+def cli(argv: list[str]) -> int:
+    args = [a for a in argv[1:] if not a.startswith("--")]
+    flags = {a for a in argv[1:] if a.startswith("--")}
+    command = args[0].lower() if args else "start"
+    open_browser = "--open" in flags
+    if command == "start":
+        try:
+            return supervise(open_browser)
+        except KeyboardInterrupt:
+            return 0
+    if command in ("run", "demo"):
+        return run_monitor(command, open_browser)
+    if command == "discover":
+        asyncio.run(discover())
+        return 0
+    if command == "update":
+        return update_command("--yes" in flags)
+    if command == "version":
+        print(VERSION)
+        return 0
+    if command == "url":  # also brings an older config.json up to date
+        print(f"http://localhost:{int(load_config()['listen_port'])}")
+        return 0
+    print(__doc__)
+    return 2
 
 
 if __name__ == "__main__":
-    arg = sys.argv[1].lower() if len(sys.argv) > 1 else "run"
-    if arg == "discover":
-        asyncio.run(discover())
-    elif arg in ("run", "demo"):
-        setup_logging()
-        try:
-            asyncio.run(main(arg))
-        except KeyboardInterrupt:
-            pass
-    else:
-        print(__doc__)
+    sys.exit(cli(sys.argv))

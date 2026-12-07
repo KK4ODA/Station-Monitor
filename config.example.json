@@ -1,8 +1,9 @@
 {
   "_readme": "Copy this file to config.json and fill in the addresses and keys. Run 'discover.bat' to find addresses.",
+  "config_version": 2,
 
   "listen_host": "0.0.0.0",
-  "listen_port": 8080,
+  "listen_port": 8642,
 
   "victron_devices": [
     { "name": "SmartSolar MPPT 100/30", "address": "AA:BB:CC:DD:EE:01", "key": "00000000000000000000000000000000" },
@@ -32,5 +33,7 @@
     "soc_percent": 15,
     "max_voltage": 13.1,
     "confirm_seconds": 120
-  }
+  },
+
+  "updates": { "check": true }
 }
