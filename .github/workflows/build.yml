@@ -1,0 +1,64 @@
+# Tests on Windows, then publishes StationMonitor-<version>.zip as a release
+# when station_monitor.py names a version that has none yet.
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Windows, Python ${{ matrix.python }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install the packages
+        run: python -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Tests (dashboard, supervisor, update and rollback)
+        run: python -m unittest discover -s tests -v
+      - name: Startup task settings
+        shell: pwsh
+        run: ./tests/check_startup_task.ps1
+
+  release:
+    name: Publish the release
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Version
+        id: v
+        run: echo "version=$(python3 tools/build_release.py --version)" >> "$GITHUB_OUTPUT"
+      - name: Build and publish, unless this version is out already
+        run: |
+          tag="v${{ steps.v.outputs.version }}"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "$tag is published already; nothing to do."
+            exit 0
+          fi
+          zip=$(python3 tools/build_release.py)
+          python3 tools/build_release.py --notes > notes.md
+          gh release create "$tag" "$zip" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Station Monitor ${{ steps.v.outputs.version }}" --notes-file notes.md
