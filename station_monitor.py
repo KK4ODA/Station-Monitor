@@ -84,6 +84,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "cell_spread_v": 0.08,
         "stale_minutes": 5,
         "repeat_minutes": 60,
+        "charger_silent_alert": False,
     },
     "shutdown": {
         "enabled": True,
@@ -349,20 +350,23 @@ async def run_litime(cfg: dict, state: State) -> None:
 
     poll = float(bcfg.get("poll_seconds", 10))
     backoff = 10.0
+    noted = BatteryNote()
     while True:
         client = BatteryClient(address=address)
         try:
-            await client.connect()
+            await asyncio.wait_for(client.connect(), BATTERY_TIMEOUT_S)
             log.info("Connected to LiTime battery %s", address)
             backoff = 10.0
             while True:
-                status = await client.read_once_async()
-                values = status.to_dict()
-                values["charge_state"] = to_plain(values.get("charge_state"))
+                # A Bluetooth read that never returns would freeze the readings
+                # with no error; give up on it and connect again.
+                status = await asyncio.wait_for(client.read_once_async(), BATTERY_TIMEOUT_S)
+                values = battery_values(status)
                 if not valid_battery(values):
                     log.warning("Discarded implausible battery reading: %s", values)
                 else:
                     state.update("litime", "battery", "LiTime 320Ah", values)
+                    noted.maybe_log(values)
                 await asyncio.sleep(poll)
         except asyncio.CancelledError:
             await client.disconnect()
@@ -375,6 +379,60 @@ async def run_litime(cfg: dict, state: State) -> None:
                 pass
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 120.0)
+
+
+BATTERY_TIMEOUT_S = 30
+BMS_SOC_AT = 90  # the BMS's own state of charge in its reply: 2 bytes, little-endian, %
+SOC_AGREEMENT = 15  # points; further apart, byte 90 is not trusted
+
+
+def battery_values(status) -> dict:
+    """The battery's readings, with the state of charge its BMS works out.
+
+    litime-ble works the SOC out as remaining Ah over the rated capacity and
+    caps it at 100%. After a long charge the remaining Ah can stand above the
+    rated capacity, so that figure stays at 100% while the battery discharges.
+    The BMS also sends its own SOC, the figure the LiTime app shows, at byte 90
+    (as aiobmsble reads it). That one is used unless it is more than
+    SOC_AGREEMENT points from remaining/capacity below 100%, which would mean
+    byte 90 holds something else on this battery.
+    """
+    values = status.to_dict()
+    values["charge_state"] = to_plain(values.get("charge_state"))
+    from_ah = values.get("soc_percent")
+    values["soc_from_ah"] = from_ah
+    raw = bytes(getattr(status, "raw", b"") or b"")
+    if len(raw) >= BMS_SOC_AT + 2:
+        bms = int.from_bytes(raw[BMS_SOC_AT:BMS_SOC_AT + 2], "little")
+        values["soc_bms"] = bms
+        if 0 <= bms <= 100 and (from_ah is None or from_ah >= 99.5
+                                or abs(bms - from_ah) <= SOC_AGREEMENT):
+            values["soc_percent"] = float(bms)
+    return values
+
+
+class BatteryNote:
+    """Logs the battery's figures when its SOC moves, and every half hour."""
+
+    def __init__(self) -> None:
+        self.soc: Optional[float] = None
+        self.at = 0.0
+        self.warned = False
+
+    def maybe_log(self, v: dict) -> None:
+        soc = v.get("soc_percent")
+        if soc == self.soc and time.time() - self.at < 1800:
+            return
+        self.soc, self.at = soc, time.time()
+        log.info("Battery %.0f%% (BMS %s, remaining/capacity %.1f%%): %.1f of %.0f Ah, "
+                 "%+.2f A, %.2f V", soc, v.get("soc_bms", "not sent"),
+                 v.get("soc_from_ah") or 0, v.get("remaining_ah") or 0,
+                 v.get("capacity_ah") or 0, v.get("current_a") or 0, v.get("voltage_v") or 0)
+        bms = v.get("soc_bms")
+        if bms is not None and soc != bms and not self.warned:
+            self.warned = True
+            log.warning("The BMS's SOC (%s%%) is far from remaining/capacity; using %.0f%%",
+                        bms, soc)
 
 
 def valid_battery(v: dict) -> bool:
@@ -442,23 +500,24 @@ def parse_vedirect(b: dict[str, str]) -> dict:
 # Simulated data for previewing the dashboard without hardware
 # --------------------------------------------------------------------------
 
+def demo_charger_on(hour: float) -> bool:
+    """The demo's AC charger has mains power from 6 PM to 6 AM, on a timer."""
+    return hour >= 18 or hour < 6
+
+
 async def run_demo(state: State) -> None:
     soc = 72.0
     yield_today = 0.0
-    ac_on = False
     while True:
         h = datetime.now().hour + datetime.now().minute / 60
         sun = max(0.0, math.sin((h - 7.5) / 10 * math.pi))
         solar_w = round(185 * sun * random.uniform(0.85, 1.0), 1)
         v = 13.1 + soc / 100 * 0.35 + (0.4 if solar_w > 20 else 0)
         i_solar = solar_w / v
-        load_w = 38 + random.uniform(-4, 25)
-        if soc < 73 and solar_w < 20:
-            ac_on = True
-        elif soc > 75 or solar_w > 40:
-            ac_on = False
-        i_ac = min(15.0, load_w / v + 1.5) if ac_on else 0.0
-        ac_state = "bulk" if ac_on else "storage"
+        load_w = 72 + random.uniform(-6, 20)  # radios, PC, inverter
+        ac_on = demo_charger_on(h)
+        i_ac = (min(15.0, load_w / v + 8) if soc < 99 else load_w / v) if ac_on else 0.0
+        ac_state = "bulk" if soc < 99 else "storage"
         i_batt = i_solar + i_ac - load_w / v
         soc = max(5.0, min(100.0, soc + i_batt * 2 / 3600 / 320 * 100 * 30))
         yield_today += solar_w * 2 / 3600 / 1000
@@ -472,13 +531,14 @@ async def run_demo(state: State) -> None:
             "solar_power": solar_w,
             "yield_today": round(yield_today, 2),
         }, rssi=-62)
-        state.update("demo_ac", "ac_charger", "Blue Smart IP22 12/15", {
-            "charge_state": ac_state,
-            "charger_error": "no_error",
-            "output_voltage1": round(v, 2),
-            "output_current1": round(i_ac, 1),
-            "temperature": 24,
-        }, rssi=-58)
+        if ac_on:  # without mains the IP22 is silent
+            state.update("demo_ac", "ac_charger", "Blue Smart IP22 12/15", {
+                "charge_state": ac_state,
+                "charger_error": "no_error",
+                "output_voltage1": round(v, 2),
+                "output_current1": round(i_ac, 1),
+                "temperature": 24,
+            }, rssi=-58)
         state.update("demo_inv", "inverter", "Phoenix Inverter", {
             "device_state": "inverting",
             "alarm": 0,
@@ -511,7 +571,6 @@ def seed_demo_history(db: "History") -> None:
     t = now - 7 * 86400
     yield_today = 0.0
     last_day = None
-    ac_on = False
     cloud = 1.0
     while t < now:
         dt = datetime.fromtimestamp(t)
@@ -521,18 +580,15 @@ def seed_demo_history(db: "History") -> None:
         h = dt.hour + dt.minute / 60
         sun = max(0.0, math.sin((h - 7.5) / 10 * math.pi))
         solar_w = 185 * sun * cloud
-        load_w = 40 + random.uniform(-5, 20)
+        load_w = 72 + random.uniform(-6, 20)
         v = 13.1 + soc / 100 * 0.35
-        if soc < 73 and solar_w < 20:
-            ac_on = True
-        elif soc > 75 or solar_w > 40:
-            ac_on = False
-        ac_a = min(15.0, load_w / v + 1.5) if ac_on else 0.0
+        ac_on = demo_charger_on(h)
+        ac_a = (min(15.0, load_w / v + 8) if soc < 99 else load_w / v) if ac_on else 0.0
         batt_a = solar_w / v + ac_a - load_w / v
         soc = max(5.0, min(100.0, soc + batt_a * 300 / 3600 / 320 * 100))
         yield_today += solar_w * 300 / 3600 / 1000
         rows.append((int(t), round(soc, 1), round(v, 3), round(batt_a, 2), round(solar_w, 1),
-                     round(yield_today, 3), round(ac_a, 2), round(load_w, 1),
+                     round(yield_today, 3), round(ac_a, 2) if ac_on else None, round(load_w, 1),
                      round(v / 4 - 0.004, 3), round(v / 4 + 0.004, 3), 18.0, 24.0))
         t += 300
     db.insert_many(rows)
@@ -582,10 +638,13 @@ class History:
         with self.lock:
             rows = self.conn.execute(
                 "SELECT * FROM samples WHERE ts >= ? ORDER BY ts", (since,)).fetchall()
+        charger = charger_events([(r[0], r[COLUMNS.index("ac_a")]) for r in rows])
         # Thin to at most ~720 points per series for the browser
         step = max(1, len(rows) // 720)
         rows = rows[::step]
-        return {c: [r[i] for r in rows] for i, c in enumerate(COLUMNS)}
+        out: dict[str, Any] = {c: [r[i] for r in rows] for i, c in enumerate(COLUMNS)}
+        out["charger"] = charger
+        return out
 
     def daily(self, days: int = 14) -> list[dict]:
         since = int(time.time() - days * 86400)
@@ -602,6 +661,30 @@ class History:
             self.conn.execute("DELETE FROM samples WHERE ts < ?",
                               (int(time.time() - keep_days * 86400),))
             self.conn.commit()
+
+
+HISTORY_GAP_S = 600  # samples further apart: the monitor was not running between them
+
+
+def charger_events(samples: list[tuple[int, Optional[float]]]) -> list[dict]:
+    """When the AC charger went silent and came back, from (ts, ac_a) samples.
+
+    The IP22 runs from the mains, so it stops broadcasting when its power is
+    cut (on this station, by a timer) and ac_a is then empty. "Disconnected"
+    is placed at the last sample that had it, "connected" at the first one.
+    Across a gap in the history nothing is said: the monitor was not running.
+    """
+    events: list[dict] = []
+    prev_ts: Optional[int] = None
+    prev_on: Optional[bool] = None
+    for ts, ac in samples:
+        on = ac is not None
+        if prev_ts is not None and ts - prev_ts > HISTORY_GAP_S:
+            prev_on = None
+        if prev_on is not None and on != prev_on:
+            events.append({"ts": ts if on else prev_ts, "on": on})
+        prev_ts, prev_on = ts, on
+    return events
 
 
 async def run_history(cfg: dict, state: State, db: History) -> None:
@@ -637,6 +720,8 @@ def evaluate_alerts(cfg: dict, state: State) -> dict[str, str]:
     active: dict[str, str] = {}
     stale_s = a["stale_minutes"] * 60
     for key, dev in list(state.devices.items()):
+        if dev.role == "ac_charger" and not a.get("charger_silent_alert"):
+            continue  # its mains power is switched off on purpose; the charts mark it
         age = dev.age()
         if age is not None and age > stale_s:
             active[f"stale_{key}"] = f"No data from {dev.name} for {int(age // 60)} min"

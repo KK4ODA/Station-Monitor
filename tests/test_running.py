@@ -47,8 +47,11 @@ class Running(unittest.TestCase):
 
     def test_demo_serves_the_dashboard_and_its_data(self):
         self.run_station("demo")
-        state = wait_for(lambda: (s := get_state(self.port)) and len(s["devices"]) >= 4 and s,
-                         60, "the demo's four devices")
+        # The demo's AC charger is on a timer, as the station's is: silent by day.
+        want = {"solar", "battery", "inverter"}
+        state = wait_for(lambda: (s := get_state(self.port))
+                         and want <= {d["role"] for d in s["devices"].values()} and s,
+                         60, "the demo's devices")
         self.assertEqual(state["version"], self.version)
         self.assertFalse(state["update"]["can_install"])
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/") as r:

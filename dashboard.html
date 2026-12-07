@@ -20,6 +20,7 @@
   .alert { background: #3a1d23; border: 1px solid var(--bad); border-radius: 8px; padding: 8px 12px; font-size: 14px; }
   .notice { margin: 8px 22px 0; background: #16263a; border: 1px solid var(--ac); border-radius: 8px;
     padding: 8px 12px; font-size: 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .notice[hidden] { display: none; }
   .notice.failed { background: #3a1d23; border-color: var(--bad); }
   .notice .grow { flex: 1; min-width: 200px; }
   .notice button, footer button { background: #222832; color: var(--text); border: 1px solid var(--dim);
@@ -55,6 +56,7 @@
   canvas { width: 100%; display: block; }
   .legend { display: flex; gap: 14px; font-size: 12px; color: var(--dim); margin-top: 4px; flex-wrap: wrap; }
   .legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px; vertical-align: middle; }
+  .legend i.dash { width: 14px; height: 0; border-radius: 0; background: none; border-top: 2px dashed var(--ac); }
   footer { color: var(--dim); font-size: 12px; padding: 0 22px 20px; }
   footer p { margin: 0 0 6px; }
   footer button { font-size: 12px; padding: 1px 8px; color: var(--dim); border-color: var(--line); }
@@ -142,7 +144,8 @@
     <canvas id="ch-power" height="220"></canvas>
     <div class="legend"><span><i style="background:var(--solar)"></i>Solar W</span>
       <span><i style="background:var(--ac)"></i>AC charger W</span>
-      <span><i style="background:var(--load)"></i>Station load W</span></div>
+      <span><i style="background:var(--load)"></i>Station load W</span>
+      <span><i class="dash"></i>Charger connected / disconnected</span></div>
     <canvas id="ch-soc" height="150" style="margin-top:14px"></canvas>
     <div class="legend"><span><i style="background:var(--batt)"></i>State of charge %</span>
       <span><i style="background:var(--dim)"></i>Battery V (right axis)</span></div>
@@ -219,6 +222,12 @@ async function refreshState() {
       $("a-v").textContent = fmt(v.output_voltage1, 2, "V");
       $("a-t").textContent = fmt(v.temperature, 0, "°C");
       $("a-state").textContent = nice(v.charge_state);
+    }
+    // The IP22 stops broadcasting when its mains power is off (here, by a timer).
+    if (!ac || ac.age_s === null || ac.age_s > 120) {
+      $("a-state").textContent = ac && ac.age_s !== null
+        ? "disconnected since " + new Date((s.now - ac.age_s) * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+        : "disconnected";
     }
     if (inv) {
       const v = inv.values;
@@ -327,6 +336,8 @@ function lineChart(canvas, t, series, opts = {}) {
     ctx.textAlign = i === 0 ? "left" : i === ticks ? "right" : "center";
     ctx.fillText(lab, X(ts), h - 6);
   }
+  const events = (opts.events || []).filter(e => e.ts >= t0 && e.ts <= t1);
+  drawEventLines(ctx, events, X, pad, ih);
   for (const s of series) {
     const [mn, mx] = s.right ? [opts.rmin, opts.rmax] : [lmin, lmax];
     const Y = v => pad.t + ih - (v - mn) / (mx - mn) * ih;
@@ -340,6 +351,37 @@ function lineChart(canvas, t, series, opts = {}) {
     }
     ctx.stroke();
   }
+  if (opts.labels) drawEventLabels(ctx, events, X, pad, w);
+}
+
+// Dashed lines where the AC charger was connected or disconnected: the lines
+// under the data, the labels over it, each where it fits without running into
+// the one before.
+function drawEventLines(ctx, events, X, pad, ih) {
+  ctx.save();
+  ctx.strokeStyle = css("--ac"); ctx.lineWidth = 1.2; ctx.setLineDash([5, 4]);
+  for (const e of events) {
+    const x = Math.round(X(e.ts)) + 0.5;
+    ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, pad.t + ih); ctx.stroke();
+  }
+  ctx.restore();
+}
+function drawEventLabels(ctx, events, X, pad, w) {
+  ctx.save();
+  ctx.font = "11px Segoe UI, system-ui"; ctx.textAlign = "left";
+  let lastRight = -Infinity;
+  for (const e of events) {
+    const x = Math.round(X(e.ts)) + 0.5;
+    const text = e.on ? "Charger connected" : "Charger disconnected";
+    const tw = ctx.measureText(text).width;
+    let lx = x + 5;
+    if (lx + tw > w - pad.r) lx = x - 5 - tw;
+    if (lx <= lastRight + 8) continue;
+    ctx.fillStyle = css("--panel"); ctx.fillRect(lx - 3, pad.t + 2, tw + 6, 15);
+    ctx.fillStyle = css("--ac"); ctx.fillText(text, lx, pad.t + 13);
+    lastRight = lx + tw;
+  }
+  ctx.restore();
 }
 
 function barChart(canvas, rows) {
@@ -379,12 +421,14 @@ async function refreshHistory() {
     const vbatt = H.batt_v.filter(v => v != null);
     const acW = H.ac_a.map((a, i) => a == null || H.batt_v[i] == null ? null : a * H.batt_v[i]);
     const gap = Math.max(600, hours * 3600 / 200);
+    const events = H.charger || [];
     lineChart($("ch-power"), H.ts, [
-      { v: H.solar_w, color: css("--solar") }, { v: acW, color: css("--ac") }, { v: H.load_w, color: css("--load") }], { gap });
+      { v: H.solar_w, color: css("--solar") }, { v: acW, color: css("--ac") }, { v: H.load_w, color: css("--load") }],
+      { gap, events, labels: true });
     const rmin = vbatt.length ? Math.floor(Math.min(...vbatt) * 2) / 2 : 12, rmax = vbatt.length ? Math.ceil(Math.max(...vbatt) * 2) / 2 : 15;
     lineChart($("ch-soc"), H.ts, [
       { v: H.soc, color: css("--batt"), width: 2.2 }, { v: H.batt_v, color: css("--dim"), right: true, width: 1.2 }],
-      { lmin: 0, lmax: 100, right: true, rmin, rmax: Math.max(rmax, rmin + 0.5), gap });
+      { lmin: 0, lmax: 100, right: true, rmin, rmax: Math.max(rmax, rmin + 0.5), gap, events });
     const daily = await (await fetch("/api/daily?days=14")).json();
     barChart($("ch-daily"), daily);
   } catch (e) { /* keep last charts */ }

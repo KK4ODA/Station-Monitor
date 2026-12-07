@@ -24,7 +24,8 @@
     "cold_battery_c": 3,
     "cell_spread_v": 0.08,
     "stale_minutes": 5,
-    "repeat_minutes": 60
+    "repeat_minutes": 60,
+    "charger_silent_alert": false
   },
 
   "shutdown": {
