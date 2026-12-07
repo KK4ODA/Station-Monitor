@@ -36,13 +36,17 @@ class Build(unittest.TestCase):
                 names = set(z.namelist())
                 self.assertEqual(names, set(build_release.SHIPPED))
                 self.assertNotIn("config.json", names)
-                bat = z.read("install.bat")
+                bat = z.read("run_monitor.bat")
                 self.assertIn(b"\r\n", bat)
                 self.assertNotIn(b"\n", bat.replace(b"\r\n", b""))
 
     def test_notes_come_from_the_changelog(self):
-        notes = build_release.notes_of(ROOT, build_release.version_of(ROOT))
-        self.assertIn("8642", notes)
+        version = build_release.version_of(ROOT)
+        notes = build_release.notes_of(ROOT, version)
+        section = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8").split(f"## {version}")[1]
+        first = section.split("\n- ", 1)[1].split("\n")[0]
+        self.assertTrue(notes.startswith("- " + first))
+        self.assertIn("**Updating:**", notes)
 
 
 class Release(unittest.TestCase):

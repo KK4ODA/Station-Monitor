@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 station_history.db
 demo_history.db
+battery_count.json
 *.log
 *.log.*
 _update/

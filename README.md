@@ -9,14 +9,16 @@ A small Windows 11 program that reads the station's power system over Bluetooth 
 | Victron inverter | Instant Readout if it has Bluetooth, otherwise a VE.Direct to USB cable |
 | LiTime 12V 320Ah Mini | Bluetooth connection to the battery's BMS |
 
-It also keeps a 400-day history, sends optional phone alerts, and shuts the PC down cleanly when the battery reaches 15%. It updates itself from this repository's releases with one click.
+It also keeps a 400-day history, sends optional phone alerts, and shuts the PC down cleanly when the battery reaches 15%. It updates itself from this repository's releases with one click. It is a Windows program, `StationMonitor.exe`; Python is not needed.
 
-## 1. Install (once, about 10 minutes)
+## 1. Install (once, about 5 minutes)
 
-1. Install Python 3.12 or newer from python.org. Tick "Add python.exe to PATH".
-2. Download the newest `StationMonitor-<version>.zip` from [Releases](https://github.com/KK4ODA/Station-Monitor/releases/latest) and unzip it somewhere permanent, for example `C:\StationMonitor`.
-3. Double-click `install.bat`.
+1. Download the newest `StationMonitor-<version>.zip` from [Releases](https://github.com/KK4ODA/Station-Monitor/releases/latest).
+2. Right-click the zip, choose **Properties**, tick **Unblock** at the bottom, and click **OK**. Without this, Windows asks about every file you open from it.
+3. Unzip it somewhere permanent, for example `C:\StationMonitor`. Keep the whole folder together: `StationMonitor.exe` needs the `_internal` folder beside it.
 4. Optional: double-click `run_demo.bat` to see the dashboard with simulated data. Close the window when done.
+
+If Windows shows "Windows protected your PC" when a program starts, click **More info**, then **Run anyway**. The program is not signed with a paid certificate, so Windows does not know it yet. `add_to_startup.bat` removes the download mark from every file in the folder.
 
 ## 2. Turn on Instant Readout and copy the keys
 
@@ -40,7 +42,7 @@ If the inverter has no Bluetooth but has a VE.Direct port: plug in a Victron VE.
 
 ## 4. Test, then run it at every login
 
-1. Double-click `run_monitor.bat`. The dashboard opens in your browser, and the window shows the log. Check that all four cards fill in within about 30 seconds.
+1. Double-click `run_monitor.bat`. The dashboard opens in your browser, and the window shows the log. Check that all four cards fill in within about 30 seconds. (Double-clicking `StationMonitor.exe` does the same without the log window.)
 2. Close the window, then double-click `add_to_startup.bat`. The monitor starts now, hidden, and again every time you log in. If it stops on an error, it starts again by itself.
 3. For a power outage, the PC must come back on its own: enable "Restore on AC power loss" (or similar) in the mini PC's BIOS, and set Windows to sign in automatically.
 
@@ -50,7 +52,7 @@ From a phone or another computer on your home network, open `http://<mini PC nam
 
 The dashboard checks this repository for a new version every 6 hours. When one is out, a blue bar says so, with **What's new** and **Update now**. **Update now** downloads the release, checks it, and restarts the monitor on the new version; the page reloads by itself after about a minute. `update.bat` on the station PC does the same and shows each step.
 
-An update replaces the program files only. `config.json`, the history and the logs stay. The files it replaced are kept in `_update\previous`: if the new version stops within 90 seconds of starting, they are put back and the dashboard says why. `update.log` records every update.
+An update replaces the program files only. `config.json`, the history and the logs stay. The files it replaced are kept in `_update\previous`. The new version's installer starts the monitor and watches it: if it is not running steadily within two and a half minutes, the earlier version is put back and the dashboard says why. `update.log` records every update.
 
 To stop the automatic check, set `"updates": { "check": false }` in `config.json`. **Check for updates** at the bottom of the dashboard still works.
 
@@ -61,6 +63,8 @@ To stop the automatic check, set `"updates": { "check": false }` in `config.json
 3. Double-click `add_to_startup.bat`. It stops the old monitor, sets up the new startup task and starts the new version. The dashboard is now at port 8642; the monitor changes `config.json` from 8080 to 8642 by itself.
 
 From then on, use **Update now** or `update.bat`.
+
+**Coming from 1.1.0 (with Python), once.** **Update now** installs 1.2.0, which still runs with Python after the update, and the bottom of the dashboard says so. Double-click `add_to_startup.bat` once: it stops the Python monitor, points the startup task at `StationMonitor.exe` and starts it. Then the `.venv` folder can be deleted.
 
 ## 6. Alerts and automatic shutdown
 
@@ -82,12 +86,15 @@ Each alert repeats at most once an hour while it stays active.
 
 | File | Purpose |
 | --- | --- |
-| `station_monitor.py` | The monitor, and the supervisor that restarts it and installs updates |
-| `updater.py` | Finds, downloads, checks and installs a release |
+| `StationMonitor.exe` | The monitor, with no window: the startup task runs it, and a double-click opens the dashboard |
+| `StationMonitorConsole.exe` | The same program in a console; the batch files run it |
+| `_internal\` | Python and the libraries both programs use |
+| `station_monitor.py`, `updater.py` | The program's source, for a station that runs it with Python |
 | `dashboard.html` | The web page; works offline |
 | `config.json` | Your devices, alerts, and shutdown settings; never part of a release |
 | `config.json.v1` | Your `config.json` as it was before the move to port 8642 |
 | `station_history.db` | History (SQLite); about 50 MB per year |
+| `battery_count.json` | The monitor's own count of the battery's charge (see below) |
 | `station_monitor.log` | Log, capped at 8 MB |
 | `update.log` | Each update, restart and rollback |
 | `_update\` | A downloaded release, and the files the last update replaced |
@@ -103,12 +110,18 @@ The `config.json` in this repository is KK4ODA's station. Releases do not contai
 - **"The monitor is already running":** the startup task runs it. `run_monitor.bat` then opens the running copy's dashboard; `remove_from_startup.bat` stops it.
 - **"Port 8642 is in use by another program":** the monitor keeps watching the battery without its dashboard and tries the port again every minute. Set `listen_port` in `config.json` to a free port and restart it.
 - **An update failed:** the dashboard shows the reason, and `update.log` has the details. The earlier version is running again.
+- **The battery's SOC or "Remaining" does not fall while the station runs on the battery:** the LiTime BMS keeps the remaining charge as a count of its own, and on some batteries that figure stays at full. When it stays put while 1 Ah has gone in or out, the monitor counts the charge itself from the battery's current, and the card says **(counted)**. The count goes back to the BMS's figure when that moves again, and to full when the charger fills the battery. `station_monitor.log` records the BMS's figures and its whole reply every half hour.
+- **The AC charger card says "disconnected since 6:00 AM":** the IP22 broadcasts only while it has mains power, so a timer that cuts the mains silences it. The history charts mark each time it went and came back with a dashed line. This raises no alarm; set `"charger_silent_alert": true` under `alerts` in `config.json` for one.
 - **Station load looks wrong:** it is calculated as solar current plus AC charger current minus battery current. It needs the solar charger, the IP22, and the battery all reporting.
+
+## Running it with Python
+
+From a copy of this repository: install Python 3.12 or newer, double-click `install.bat` (it makes `.venv` and installs `requirements.txt`), then use the batch files as above. Each runs `StationMonitorConsole.exe` when it is in the folder and the Python program otherwise. `python tools/build_exe.py` builds the Windows program and its release zip into `dist\`; it needs `requirements-build.txt` as well.
 
 ## Making a release
 
-1. Raise `VERSION` in `station_monitor.py`, for example to `1.2.0`.
-2. Add a `## 1.2.0` section at the top of `CHANGELOG.md`; it becomes the release notes.
-3. Push to `main`. GitHub Actions runs the tests on Windows with Python 3.12, 3.13 and 3.14, including a full update from the previous version and a rollback, then publishes `StationMonitor-1.2.0.zip` as release `v1.2.0`. Stations offer it within 6 hours.
+1. Raise `VERSION` in `station_monitor.py`, for example to `1.3.0`.
+2. Add a `## 1.3.0` section at the top of `CHANGELOG.md`; it becomes the release notes.
+3. Push to `main`. GitHub Actions runs the tests on Windows with Python 3.12, 3.13 and 3.14, builds the Windows program, and tests it: an update from the previous version through the dashboard, through `update.bat` and under a real startup task, a rollback of a broken release, and the update from 1.1.0. Then it publishes `StationMonitor-1.3.0.zip` as release `v1.3.0`. Stations offer it within 6 hours.
 
 A push that leaves `VERSION` unchanged runs the tests and publishes nothing.

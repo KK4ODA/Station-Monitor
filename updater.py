@@ -8,11 +8,19 @@ installed and while they are being replaced.
 Usage (the monitor and update.bat call it; you rarely need to):
   python updater.py apply    [--target DIR]   install the release staged in DIR\\_update\\staged
   python updater.py rollback [--target DIR]   put back the files the last update replaced
+
+StationMonitorConsole.exe takes the same two commands. An installed exe
+cannot be replaced while it runs, so the running monitor hands an update to
+the staged release's own exe, which waits for it to stop, installs, starts
+the new version, and puts the old one back if the new one does not run:
+  StationMonitorConsole.exe apply --target DIR --after PID --restart MODE
+Older versions call it with exactly these arguments; keep them working.
 """
 
 from __future__ import annotations
 
 import argparse
+import filecmp
 import hashlib
 import json
 import os
@@ -39,7 +47,7 @@ EXIT_UPDATE = 75           # the monitor staged an update; install it, then star
 EXIT_ALREADY_RUNNING = 3   # another copy of the monitor holds the dashboard port
 
 # What an update never writes, whatever a release contains.
-KEPT = {"config.json", "station_history.db", "demo_history.db"}
+KEPT = {"config.json", "station_history.db", "demo_history.db", "battery_count.json"}
 KEPT_DIRS = {".venv", "_update", "__pycache__"}
 
 UPDATE_DIR = "_update"
@@ -47,6 +55,19 @@ STAGED = "staged"
 PREVIOUS = "previous"
 RESULT = "result.json"
 LOG = "update.log"
+RUNNING = "running.json"        # the monitor says it runs (written in its first minute)
+SUPERVISOR = "supervisor.json"  # the supervisor's process, so a failed update can stop it
+APPLYING = "applying.json"      # an installer is at work; its files are not cleaned up
+
+# The Windows build: one folder, two programs sharing _internal.
+FROZEN = bool(getattr(sys, "frozen", False))
+SUFFIX = ".exe" if os.name == "nt" else ""
+GUI_EXE = "StationMonitor" + SUFFIX                 # no window: the startup task runs it
+CONSOLE_EXE = "StationMonitorConsole" + SUFFIX      # a console: the batch files run it
+STARTUP_TASK = "KK4ODA Station Monitor"
+
+TRIAL_START_S = 150  # a new version must be running within this, after an update...
+TRIAL_UP_S = 30      # ...and keep running this long, or the old one is put back
 
 
 # --------------------------------------------------------------------------
@@ -95,8 +116,9 @@ class Release:
     digest: Optional[str]  # "sha256:<hex>" when GitHub gives one
 
 
-def releases_url() -> str:
-    return os.environ.get(RELEASES_URL_ENV) or RELEASES_URL
+def releases_url(configured: Optional[str] = None) -> str:
+    """Where to look: the environment's choice, config.json's, or GitHub."""
+    return os.environ.get(RELEASES_URL_ENV) or configured or RELEASES_URL
 
 
 def _request(url: str, accept: str = "*/*") -> urllib.request.Request:
@@ -200,6 +222,9 @@ def stage(zip_path: Path, target: Path, expected: Optional[str] = None) -> str:
             out.parent.mkdir(parents=True, exist_ok=True)
             with z.open(name) as src, out.open("wb") as dst:
                 shutil.copyfileobj(src, dst)
+            mode = (z.getinfo(name).external_attr >> 16) & 0o777
+            if mode and os.name != "nt":  # a program built on Linux keeps its execute bit
+                os.chmod(out, mode)
     for need in ("station_monitor.py", "updater.py", "dashboard.html"):
         if not (staged / need).is_file():
             raise ValueError(f"the release has no {need}")
@@ -254,18 +279,48 @@ def _files(folder: Path) -> list[str]:
 
 
 def _write_result(target: Path, result: dict) -> None:
-    path = target / UPDATE_DIR / RESULT
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    write_json(target / UPDATE_DIR / RESULT, result)
+
+
+ASIDE = ".replaced-"
 
 
 def _copy_in(src: Path, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_name(dest.name + ".new")
     shutil.copy2(src, tmp)
-    os.replace(tmp, dest)
+    try:
+        os.replace(tmp, dest)
+    except PermissionError:
+        # Windows will not overwrite a running program or a loaded DLL, but
+        # it lets one be renamed. cleanup() deletes it once it is free.
+        n = 1
+        while dest.with_name(f"{dest.name}{ASIDE}{n}").exists():
+            n += 1
+        os.replace(dest, dest.with_name(f"{dest.name}{ASIDE}{n}"))
+        os.replace(tmp, dest)
+
+
+def _same(a: Path, b: Path) -> bool:
+    try:
+        return a.stat().st_size == b.stat().st_size and filecmp.cmp(a, b, shallow=False)
+    except OSError:
+        return False
+
+
+def write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_json(path: Path) -> Optional[dict]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def install_packages(target: Path) -> tuple[bool, str]:
@@ -284,7 +339,10 @@ def install_packages(target: Path) -> tuple[bool, str]:
 
 
 def apply(target: Path) -> dict:
-    """Install target/_update/staged over target. Rolls back on failure."""
+    """Install target/_update/staged over target. Rolls back on failure.
+
+    A file the same as the one installed is left alone: most of the build's
+    libraries do not change from one version to the next."""
     staged = target / UPDATE_DIR / STAGED
     previous = target / UPDATE_DIR / PREVIOUS
     old = version_in(target) or "unknown"
@@ -293,7 +351,7 @@ def apply(target: Path) -> dict:
         raise SystemExit("nothing staged to install")
     note(target, f"installing {new} over {old}")
 
-    files = _files(staged)
+    files = [rel for rel in _files(staged) if not _same(staged / rel, target / rel)]
     if previous.exists():
         shutil.rmtree(previous)
     previous.mkdir(parents=True)
@@ -330,7 +388,8 @@ def apply(target: Path) -> dict:
             note(target, result["message"])
             return result
 
-    shutil.rmtree(staged, ignore_errors=True)
+    if not _runs_from(staged):  # the staged exe installing itself cannot delete itself
+        shutil.rmtree(staged, ignore_errors=True)
     result = {"ok": True, "from": old, "to": new, "at": time.time(),
               "message": f"updated from {old} to {new}"}
     _write_result(target, result)
@@ -393,14 +452,277 @@ def run_staged_apply(target: Path, echo: bool = False) -> bool:
     return done.returncode == 0 and bool(result and result.get("ok"))
 
 
+# --------------------------------------------------------------------------
+# The Windows build: handing over, starting again, watching, cleaning up
+# --------------------------------------------------------------------------
+
+RESTART_MODES = {
+    "hidden",   # through the startup task when it runs this folder's monitor, else StationMonitor.exe
+    "console",  # StationMonitorConsole.exe in a new console window (it was run from run_monitor.bat)
+    "task",     # through the startup task only, when there is one (update.bat)
+}
+HANDOVER_WAIT_S = 30  # the staged installer must say it started within this
+
+
+def _runs_from(folder: Path) -> bool:
+    """Whether this process is a frozen exe inside folder."""
+    if not FROZEN:
+        return False
+    try:
+        Path(sys.executable).resolve().relative_to(folder.resolve())
+    except ValueError:
+        return False
+    return True
+
+
+def wait_for_exit(pid: int, timeout: float) -> bool:
+    """Wait up to timeout seconds for process pid to end. True once it has."""
+    if pid <= 0:
+        return True
+    if os.name == "nt":
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return True  # gone already
+        try:
+            return k32.WaitForSingleObject(handle, int(timeout * 1000)) == 0
+        finally:
+            k32.CloseHandle(handle)
+    deadline = time.time() + timeout
+    while True:
+        try:
+            os.kill(pid, 0)
+            with open(f"/proc/{pid}/stat", "rb") as f:  # an exited child not yet reaped
+                if f.read().rsplit(b")", 1)[1].split()[0] == b"Z":
+                    return True
+        except (ProcessLookupError, FileNotFoundError):
+            return True
+        except (OSError, IndexError):
+            pass
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.2)
+
+
+def pid_alive(pid: int) -> bool:
+    return not wait_for_exit(pid, 0)
+
+
+def kill_tree(pid: int) -> None:
+    if pid <= 0 or not pid_alive(pid):
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], capture_output=True,
+                       creationflags=_no_window())
+    else:
+        import signal
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGTERM)
+        except OSError:
+            pass
+    wait_for_exit(pid, 15)
+
+
+def spawn(cmd: list[str], cwd: Path, console: bool = False,
+          stderr_to: Optional[Path] = None) -> subprocess.Popen:
+    """Start a program that outlives this one: its own process group and, on
+    Windows, out of this one's job (the startup task runs us in a job) when
+    Windows allows it."""
+    kw: dict = {"cwd": cwd}
+    if not console:
+        kw.update(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL)
+    if stderr_to is not None and not console:
+        kw["stderr"] = open(stderr_to, "ab")
+    try:
+        if os.name != "nt":
+            return subprocess.Popen(cmd, start_new_session=True, **kw)
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | (
+            subprocess.CREATE_NEW_CONSOLE if console else subprocess.CREATE_NO_WINDOW)
+        try:
+            return subprocess.Popen(cmd, creationflags=flags | subprocess.CREATE_BREAKAWAY_FROM_JOB,
+                                    **kw)
+        except OSError:  # the job does not allow it
+            return subprocess.Popen(cmd, creationflags=flags, **kw)
+    finally:
+        if hasattr(kw.get("stderr"), "close"):
+            kw["stderr"].close()
+
+
+def _task_runs(target: Path) -> bool:
+    """Whether the startup task exists and runs the monitor in target."""
+    if os.name != "nt":
+        return False
+    done = subprocess.run(["schtasks", "/query", "/tn", STARTUP_TASK, "/xml"],
+                          capture_output=True, creationflags=_no_window())
+    if done.returncode != 0:
+        return False
+    raw = done.stdout
+    text = raw.decode("utf-16", "replace") if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or \
+        raw[1:2] == b"\0" else raw.decode("mbcs" if os.name == "nt" else "utf-8", "replace")
+    return str(target).lower().rstrip("\\") in text.lower()
+
+
+def start_monitor(target: Path, mode: str) -> Optional[subprocess.Popen]:
+    """Start the installed monitor as mode says. Returns the process when this
+    started it directly, None when the task did or nothing was started."""
+    if mode == "console":
+        return spawn([str(target / CONSOLE_EXE), "start"], target, console=True)
+    if _task_runs(target):
+        since = time.time()
+        subprocess.run(["schtasks", "/run", "/tn", STARTUP_TASK], capture_output=True,
+                       creationflags=_no_window())
+        # The task does not start while Windows still counts the last run as
+        # running; then start it directly.
+        if _supervisor_since(target, since - 2, 20):
+            return None
+        note(target, "the startup task did not start the monitor; starting it directly")
+    elif mode == "task":
+        return None
+    return spawn([str(target / GUI_EXE), "start"], target)
+
+
+def _supervisor_since(target: Path, since: float, wait: float) -> Optional[dict]:
+    deadline = time.time() + wait
+    while True:
+        sup = read_json(target / UPDATE_DIR / SUPERVISOR)
+        if sup and float(sup.get("at") or 0) >= since:
+            return sup
+        if time.time() >= deadline:
+            return None
+        time.sleep(0.5)
+
+
+def watch(target: Path, version: str, since: float) -> tuple[bool, str]:
+    """Whether the monitor started at since runs version and keeps running."""
+    deadline = since + TRIAL_START_S
+    while time.time() < deadline:
+        r = read_json(target / UPDATE_DIR / RUNNING)
+        if r and r.get("version") == version and float(r.get("started") or 0) >= since - 2:
+            if r.get("other_copy"):
+                return True, "another copy of the monitor holds the dashboard's port"
+            if float(r.get("beat") or 0) - float(r["started"]) >= TRIAL_UP_S:
+                return True, ""
+        time.sleep(1)
+    return False, f"did not keep running for {TRIAL_UP_S} s within {TRIAL_START_S} s of its start"
+
+
+def install_and_restart(target: Path, after: int, mode: Optional[str]) -> bool:
+    """The staged release's exe installs itself: after process `after` (the
+    old monitor) has stopped, install, start the monitor as `mode` says, and
+    put the old version back if the new one does not run."""
+    write_json(target / UPDATE_DIR / APPLYING, {"pid": os.getpid(), "at": time.time()})
+    try:
+        if after and not wait_for_exit(after, 60):
+            note(target, f"the old monitor (process {after}) has not stopped after 60 s; "
+                         f"installing anyway")
+        try:
+            result = apply(target)
+        except Exception as e:  # before any file was replaced: the old version stands
+            result = {"ok": False, "from": version_in(target) or "unknown",
+                      "to": version_in(target / UPDATE_DIR / STAGED) or "unknown",
+                      "at": time.time(), "message": f"the install stopped: {e}"}
+            _write_result(target, result)
+            note(target, result["message"])
+        if not mode:
+            return bool(result.get("ok"))
+        if not result.get("ok"):
+            start_monitor(target, mode)  # the old version, put back by apply
+            return False
+        since = time.time()
+        proc = start_monitor(target, mode)
+        if proc is None and mode == "task" and not _task_runs(target):
+            note(target, f"{result['to']} is installed; start it with run_monitor.bat")
+            return True
+        ok, why = watch(target, result["to"], since)
+        if ok:
+            note(target, f"{result['to']} is running" + (f" ({why})" if why else ""))
+            return True
+        sup = read_json(target / UPDATE_DIR / SUPERVISOR)
+        if sup and float(sup.get("at") or 0) >= since - 2:
+            kill_tree(int(sup.get("pid") or 0))
+        if proc is not None:
+            kill_tree(proc.pid)
+        if os.name == "nt" and _task_runs(target):
+            subprocess.run(["schtasks", "/end", "/tn", STARTUP_TASK], capture_output=True,
+                           creationflags=_no_window())
+        rollback(target, why)
+        start_monitor(target, mode)
+        return False
+    finally:
+        (target / UPDATE_DIR / APPLYING).unlink(missing_ok=True)
+
+
+def hand_over(target: Path, mode: str) -> bool:
+    """For the frozen monitor's supervisor, which has just seen the monitor
+    stop to be updated: start the staged release's installer, which waits for
+    this process to stop. False when it could not start; the old version then
+    keeps running."""
+    staged = target / UPDATE_DIR / STAGED
+    exe = staged / CONSOLE_EXE
+    new = version_in(staged) or "the new version"
+    old = version_in(target) or "unknown"
+
+    def failed(why: str) -> bool:
+        result = {"ok": False, "from": old, "to": new, "at": time.time(),
+                  "message": f"{why}; {old} stays"}
+        _write_result(target, result)
+        note(target, result["message"])
+        return False
+
+    if not exe.is_file():
+        return failed(f"the release has no {CONSOLE_EXE}")
+    (target / UPDATE_DIR / APPLYING).unlink(missing_ok=True)
+    since = time.time()
+    try:
+        proc = spawn([str(exe), "apply", "--target", str(target), "--after", str(os.getpid()),
+                      "--restart", mode], target, stderr_to=target / LOG)
+    except OSError as e:
+        return failed(f"its installer did not start ({e})")
+    deadline = since + HANDOVER_WAIT_S
+    while time.time() < deadline:
+        a = read_json(target / UPDATE_DIR / APPLYING)
+        if a and a.get("pid") == proc.pid and float(a.get("at") or 0) >= since - 2:
+            note(target, f"{new}'s installer is at work (process {proc.pid}); this monitor stops")
+            return True
+        code = proc.poll()
+        if code is not None:
+            return failed(f"its installer stopped with exit code {code}")
+        time.sleep(0.2)
+    kill_tree(proc.pid)
+    return failed(f"its installer did not start within {HANDOVER_WAIT_S} s")
+
+
+def cleanup(target: Path) -> None:
+    """Delete what earlier updates left behind and nothing holds any more."""
+    for folder, deep in ((target, False), (target / "_internal", True)):
+        if folder.is_dir():
+            for path in (folder.rglob if deep else folder.glob)(f"*{ASIDE}*"):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+    staged = target / UPDATE_DIR / STAGED
+    applying = read_json(target / UPDATE_DIR / APPLYING)
+    if staged.exists() and not (applying and pid_alive(int(applying.get("pid") or 0))):
+        shutil.rmtree(staged, ignore_errors=True)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("action", choices=["apply", "rollback"])
     ap.add_argument("--target", type=Path, default=Path(__file__).resolve().parent)
+    ap.add_argument("--after", type=int, default=0,
+                    help="wait for this process to stop before installing")
+    ap.add_argument("--restart", choices=sorted(RESTART_MODES),
+                    help="then start the monitor, watch it, and roll back if it does not run")
     args = ap.parse_args(argv)
     target = args.target.resolve()
     if args.action == "apply":
+        if args.after or args.restart:
+            return 0 if install_and_restart(target, args.after, args.restart) else 1
         return 0 if apply(target).get("ok") else 1
     return 0 if rollback(target, "was undone by hand").get("from") else 1
 

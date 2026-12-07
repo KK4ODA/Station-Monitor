@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import tempfile
+import time
 import unittest
+from pathlib import Path
 
 import helpers  # noqa: F401  (puts the program on the path)
 
@@ -52,6 +55,71 @@ class StateOfCharge(unittest.TestCase):
         v = sm.battery_values(parse_payload(frame(160.0, 320.0, 50)[:80]))
         self.assertEqual(v["soc_percent"], 50.0)
         self.assertNotIn("soc_bms", v)
+
+
+
+def reading(remaining: float, amps: float, capacity: float = 320.0) -> dict:
+    return {"remaining_ah": remaining, "capacity_ah": capacity, "current_a": amps,
+            "soc_percent": round(min(remaining, capacity) / capacity * 100, 1),
+            "voltage_v": 13.2}
+
+
+class ChargeCount(unittest.TestCase):
+    def run_for(self, count, minutes, remaining, amps, start=0.0, every=10):
+        t, v = start, None
+        for _ in range(int(minutes * 60 / every)):
+            v = count.update(reading(remaining, amps), now=t)
+            t += every
+        return v, t
+
+    def test_a_bms_that_counts_is_shown_as_it_is(self):
+        count = sm.ChargeCount()
+        t = 0.0
+        for i in range(120):  # 6 A out for 20 min, the BMS counting down
+            v = count.update(reading(320 - i * 6 * 10 / 3600, -6), now=t)
+            t += 10
+        self.assertEqual(v["soc_source"], "bms")
+        self.assertAlmostEqual(v["remaining_ah"], 320 - 119 / 60, places=2)
+
+    def test_a_bms_stuck_at_full_is_counted_for(self):
+        count = sm.ChargeCount()
+        v, t = self.run_for(count, 9, 320, -6)  # 0.9 Ah out: not yet
+        self.assertEqual(v["soc_source"], "bms")
+        self.assertEqual(v["remaining_ah"], 320)
+        v, t = self.run_for(count, 51, 320, -6, start=t)  # an hour at 6 A
+        self.assertEqual(v["soc_source"], "counted")
+        self.assertAlmostEqual(v["remaining_ah"], 314.0, delta=0.05)
+        self.assertAlmostEqual(v["soc_percent"], 98.1, delta=0.05)
+        self.assertEqual(v["remaining_bms_ah"], 320)
+        # The BMS's figure moves again: it is shown, and the count follows it.
+        v = count.update(reading(310.0, -6), now=t)
+        self.assertEqual((v["soc_source"], v["remaining_ah"]), ("bms", 310.0))
+
+    def test_nothing_is_counted_across_a_gap(self):
+        count = sm.ChargeCount()
+        v, t = self.run_for(count, 30, 320, -6)
+        before = v["remaining_ah"]
+        v = count.update(reading(320, -6), now=t + 3600)  # an hour with no readings
+        self.assertEqual(v["remaining_ah"], before)
+
+    def test_charging_stops_at_the_capacity(self):
+        count = sm.ChargeCount()
+        v, t = self.run_for(count, 60, 320, -6)
+        v, t = self.run_for(count, 120, 320, 10, start=t)  # 20 Ah back in
+        self.assertEqual(v["remaining_ah"], 320.0)
+        self.assertEqual(v["soc_percent"], 100.0)
+
+    def test_a_restart_goes_on_from_the_saved_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "battery_count.json"
+            count = sm.ChargeCount(path)
+            now = time.time()
+            for i in range(360):  # an hour at 6 A, readings every 10 s up to now
+                v = count.update(reading(320, -6), now=now - 3600 + i * 10)
+            again = sm.ChargeCount(path)
+            v2 = again.update(reading(320, -6), now=now + 5)
+        self.assertEqual(v2["soc_source"], "counted")
+        self.assertAlmostEqual(v2["remaining_ah"], v["remaining_ah"], delta=0.2)
 
 
 if __name__ == "__main__":

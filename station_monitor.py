@@ -12,16 +12,20 @@ SQLite, sends optional phone alerts through ntfy.sh, and can shut the PC
 down cleanly when the battery runs low. It checks GitHub for new versions
 and installs one when asked.
 
-Usage:
-  python station_monitor.py            run the monitor, restarted if it stops
+Usage (StationMonitorConsole.exe takes the same commands as
+station_monitor.py; StationMonitor.exe is the same without a window):
+  StationMonitorConsole.exe start      run the monitor, restarted if it stops
                                        and updated in place (reads config.json)
-  python station_monitor.py run        run the monitor alone, with no restarts
-  python station_monitor.py discover   list nearby Victron and LiTime devices
-  python station_monitor.py demo       run with simulated data (no Bluetooth)
-  python station_monitor.py update     check for a new version and install it
-  python station_monitor.py version    print the version
-  python station_monitor.py url        print the dashboard's address
-Add --open to open the dashboard in the browser once it is up.
+  StationMonitorConsole.exe run        run the monitor alone, with no restarts
+  StationMonitorConsole.exe discover   list nearby Victron and LiTime devices
+  StationMonitorConsole.exe demo       run with simulated data (no Bluetooth)
+  StationMonitorConsole.exe update     check for a new version and install it
+  StationMonitorConsole.exe version    print the version
+  StationMonitorConsole.exe url        print the dashboard's address
+  StationMonitorConsole.exe selftest   check that the build has everything it loads
+Add --open to open the dashboard in the browser once it is up. With no
+command, station_monitor.py runs "start" (the startup task of 1.1.0 runs it
+that way) and the exe runs "start --open" (it was double-clicked).
 """
 
 from __future__ import annotations
@@ -35,6 +39,7 @@ import math
 import os
 import random
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -50,11 +55,15 @@ from typing import Any, Optional
 
 import updater
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
-HERE = Path(__file__).resolve().parent
+# Built with PyInstaller, the program is StationMonitor.exe in the folder
+# that holds config.json; run with Python, it is station_monitor.py there.
+FROZEN = updater.FROZEN
+HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
 CONFIG_PATH = HERE / "config.json"
 DB_PATH = HERE / "station_history.db"
+COUNT_PATH = HERE / "battery_count.json"
 LOG_PATH = HERE / "station_monitor.log"
 DASHBOARD_PATH = HERE / "dashboard.html"
 
@@ -112,6 +121,13 @@ def deep_merge(base: dict, override: dict) -> dict:
 
 
 def load_config() -> dict:
+    example = HERE / "config.example.json"
+    if not CONFIG_PATH.exists() and example.exists():
+        try:  # the first start of a new install
+            shutil.copyfile(example, CONFIG_PATH)
+            log.info("config.json made from config.example.json; edit it for your devices")
+        except OSError:
+            pass
     if not CONFIG_PATH.exists():
         log.warning("config.json not found; using defaults (no devices configured)")
         return dict(DEFAULT_CONFIG)
@@ -351,6 +367,7 @@ async def run_litime(cfg: dict, state: State) -> None:
     poll = float(bcfg.get("poll_seconds", 10))
     backoff = 10.0
     noted = BatteryNote()
+    count = ChargeCount(COUNT_PATH)
     while True:
         client = BatteryClient(address=address)
         try:
@@ -365,8 +382,9 @@ async def run_litime(cfg: dict, state: State) -> None:
                 if not valid_battery(values):
                     log.warning("Discarded implausible battery reading: %s", values)
                 else:
+                    values = count.update(values)
                     state.update("litime", "battery", "LiTime 320Ah", values)
-                    noted.maybe_log(values)
+                    noted.maybe_log(values, bytes(getattr(status, "raw", b"") or b""))
                 await asyncio.sleep(poll)
         except asyncio.CancelledError:
             await client.disconnect()
@@ -412,27 +430,94 @@ def battery_values(status) -> dict:
 
 
 class BatteryNote:
-    """Logs the battery's figures when its SOC moves, and every half hour."""
+    """Logs the battery's figures when its SOC moves, and every half hour,
+    with the BMS's whole reply, so a report can be read byte by byte."""
 
     def __init__(self) -> None:
         self.soc: Optional[float] = None
         self.at = 0.0
         self.warned = False
 
-    def maybe_log(self, v: dict) -> None:
+    def maybe_log(self, v: dict, raw: bytes = b"") -> None:
         soc = v.get("soc_percent")
         if soc == self.soc and time.time() - self.at < 1800:
             return
         self.soc, self.at = soc, time.time()
-        log.info("Battery %.0f%% (BMS %s, remaining/capacity %.1f%%): %.1f of %.0f Ah, "
-                 "%+.2f A, %.2f V", soc, v.get("soc_bms", "not sent"),
-                 v.get("soc_from_ah") or 0, v.get("remaining_ah") or 0,
-                 v.get("capacity_ah") or 0, v.get("current_a") or 0, v.get("voltage_v") or 0)
+        log.info("Battery %.0f%% (%s; BMS SOC %s, BMS remaining %.1f of %.0f Ah): %.1f Ah shown, "
+                 "%+.2f A, %.2f V. BMS reply %s", soc, v.get("soc_source", "bms"),
+                 v.get("soc_bms", "not sent"), v.get("remaining_bms_ah", v.get("remaining_ah")) or 0,
+                 v.get("capacity_ah") or 0, v.get("remaining_ah") or 0, v.get("current_a") or 0,
+                 v.get("voltage_v") or 0, raw.hex() or "not kept")
         bms = v.get("soc_bms")
         if bms is not None and soc != bms and not self.warned:
             self.warned = True
             log.warning("The BMS's SOC (%s%%) is far from remaining/capacity; using %.0f%%",
                         bms, soc)
+
+
+COUNT_GAP_S = 120         # readings further apart: nothing is counted across the gap
+COUNT_MISSED_AH = 1.0     # the BMS's remaining has missed this much: show the monitor's count
+COUNT_KEPT_S = 3600       # a saved count older than this is not taken up again
+
+
+class ChargeCount:
+    """The monitor's own count of the charge in the battery, from the current
+    the BMS measures, for when the BMS's remaining-charge figure stays put
+    while current flows (KK4ODA's station, 2026-12: it stayed at full all day
+    on 80 W). While the BMS's figure moves, it is shown and the count follows
+    it; once the count has moved COUNT_MISSED_AH away from a figure that has
+    not moved, the count is shown, marked "counted", until the BMS's figure
+    moves again. A full charge brings the count back to the top: it never
+    goes above the capacity.
+    """
+
+    def __init__(self, path: Optional[Path] = None) -> None:
+        self.path = path
+        self.ah: Optional[float] = None   # the count
+        self.bms_ah: Optional[float] = None
+        self.at: Optional[float] = None
+        self.counting = False
+        self.saved = 0.0
+        saved = updater.read_json(path) if path else None
+        if saved and time.time() - float(saved.get("at") or 0) < COUNT_KEPT_S:
+            try:
+                self.ah, self.bms_ah = float(saved["ah"]), float(saved["bms_ah"])
+                self.at, self.counting = float(saved["at"]), bool(saved.get("counting"))
+            except (KeyError, TypeError, ValueError):
+                self.ah = self.bms_ah = self.at = None
+
+    def update(self, v: dict, now: Optional[float] = None) -> dict:
+        now = time.time() if now is None else now
+        bms, cap, amps = v.get("remaining_ah"), v.get("capacity_ah"), v.get("current_a")
+        if bms is None or not cap or amps is None:
+            return v
+        if self.ah is None or self.bms_ah is None or abs(bms - self.bms_ah) >= 0.05:
+            if self.counting and self.bms_ah is not None:
+                log.info("The BMS's remaining charge moves again (%.1f Ah); showing it", bms)
+            self.ah, self.bms_ah, self.counting = min(bms, cap), bms, False
+        else:
+            if self.at is not None and 0 < now - self.at <= COUNT_GAP_S:
+                self.ah = max(0.0, min(cap, self.ah + amps * (now - self.at) / 3600))
+            if not self.counting and abs(self.ah - min(bms, cap)) >= COUNT_MISSED_AH:
+                self.counting = True
+                log.warning("The BMS's remaining charge has stayed at %.1f Ah while %.1f Ah "
+                            "went %s; the dashboard shows the monitor's own count",
+                            bms, abs(self.ah - min(bms, cap)),
+                            "out" if self.ah < min(bms, cap) else "in")
+        self.at = now
+        if self.counting:
+            v = dict(v, remaining_bms_ah=bms, remaining_ah=round(self.ah, 2),
+                     soc_percent=round(self.ah / cap * 100, 1), soc_source="counted")
+        else:
+            v = dict(v, soc_source="bms")
+        if self.path and now - self.saved >= 60:
+            self.saved = now
+            try:
+                updater.write_json(self.path, {"ah": self.ah, "bms_ah": self.bms_ah, "at": now,
+                                               "counting": self.counting})
+            except OSError:
+                pass
+        return v
 
 
 def valid_battery(v: dict) -> bool:
@@ -813,6 +898,7 @@ class Updates:
 
     def __init__(self, cfg: dict, demo: bool) -> None:
         self.auto_check = bool(cfg["updates"].get("check", True)) and not demo
+        self.url = updater.releases_url(cfg["updates"].get("releases_url"))
         self.supervised = os.environ.get(SUPERVISED_ENV) == "1" and not demo
         self.latest: Optional[updater.Release] = None
         self.checked: Optional[float] = None
@@ -840,11 +926,15 @@ class Updates:
             "status": self.status,
             "error": self.error,
             "last": last,
+            # A station updated from 1.1.0 runs on Python until add_to_startup.bat
+            # is run once; the dashboard says so.
+            "runs": "exe" if FROZEN else "python",
+            "exe_here": (HERE / updater.GUI_EXE).is_file(),
         }
 
     async def check(self) -> None:
         try:
-            self.latest = await asyncio.to_thread(updater.latest_release)
+            self.latest = await asyncio.to_thread(updater.latest_release, self.url)
             self.check_error = ""
             if self.available():
                 log.info("Version %s is available (this is %s)", self.latest.version, VERSION)
@@ -1099,6 +1189,8 @@ async def main(mode: str, open_browser: bool = False) -> int:
     serving = await start_dashboard(runner, cfg, open_browser)
     if serving is None:
         await runner.cleanup()
+        if not demo:
+            say_running(time.time(), other_copy=True)
         return updater.EXIT_ALREADY_RUNNING
 
     tasks = [
@@ -1108,6 +1200,8 @@ async def main(mode: str, open_browser: bool = False) -> int:
     ]
     if not serving:
         tasks.append(asyncio.create_task(retry_dashboard(runner, cfg)))
+    if not demo:
+        tasks.append(asyncio.create_task(announce_running()))
     if demo:
         tasks.append(asyncio.create_task(run_demo(state)))
     else:
@@ -1139,6 +1233,26 @@ async def main(mode: str, open_browser: bool = False) -> int:
     return exit_code
 
 
+def say_running(started: float, other_copy: bool = False) -> None:
+    try:
+        updater.write_json(HERE / updater.UPDATE_DIR / updater.RUNNING, {
+            "version": VERSION, "pid": os.getpid(), "started": started, "beat": time.time(),
+            "other_copy": other_copy})
+    except OSError:
+        pass
+
+
+async def announce_running() -> None:
+    """For an update's installer, which watches that a new version keeps
+    running before it lets the old one go: the version and a heartbeat,
+    through the monitor's first minutes."""
+    started = time.time()
+    while time.time() - started <= 2 * updater.TRIAL_UP_S:
+        say_running(started)
+        await asyncio.sleep(5)
+    say_running(started)
+
+
 def run_monitor(mode: str, open_browser: bool) -> int:
     setup_logging()
     log.info("Station Monitor %s starting%s", VERSION, " (demo)" if mode == "demo" else "")
@@ -1167,11 +1281,18 @@ def supervise(open_browser: bool) -> int:
     it is started again, so what it does between runs is kept simple.
     """
     updater.trim_log(HERE)
+    updater.cleanup(HERE)
+    updater.write_json(HERE / updater.UPDATE_DIR / updater.SUPERVISOR, {
+        "pid": os.getpid(), "version": VERSION, "at": time.time(), "exe": sys.executable})
+    # How an update starts the monitor again: as it was started.
+    restart = ("console" if Path(sys.executable).name.lower() == updater.CONSOLE_EXE.lower()
+               else "hidden")
     env = dict(os.environ)
     env[SUPERVISED_ENV] = "1"
     first, failures, trial = True, 0, False
     while True:
-        cmd = [sys.executable, str(HERE / "station_monitor.py"), "run"]
+        cmd = ([sys.executable, "run"] if FROZEN
+               else [sys.executable, str(HERE / "station_monitor.py"), "run"])
         if first and open_browser:
             cmd.append("--open")
         first = False
@@ -1194,8 +1315,14 @@ def supervise(open_browser: bool) -> int:
 
         if code == updater.EXIT_UPDATE:
             updater.note(HERE, "the monitor stopped to be updated")
-            trial = updater.run_staged_apply(HERE)
             failures = 0
+            if FROZEN:
+                # This exe cannot be replaced while it runs: the new version's
+                # own installer takes over, and this supervisor stops.
+                if updater.hand_over(HERE, restart):
+                    return 0
+                continue
+            trial = updater.run_staged_apply(HERE)
             continue
         if trial and code not in (0, updater.EXIT_ALREADY_RUNNING) and ran < UPDATE_TRIAL_S:
             updater.rollback(HERE, f"stopped {ran:.0f} s after it started (exit code {code})")
@@ -1251,7 +1378,7 @@ def update_command(assume_yes: bool) -> int:
 
     print("Checking GitHub for a newer version...")
     try:
-        release = updater.latest_release()
+        release = updater.latest_release(updater.releases_url(cfg["updates"].get("releases_url")))
     except Exception as e:
         print(f"Could not reach GitHub: {e}")
         return 1
@@ -1283,6 +1410,18 @@ def update_command(assume_yes: bool) -> int:
     except Exception as e:
         print(f"\nCould not get {release.version}: {e}")
         return 1
+    if FROZEN:
+        # This exe cannot replace itself while it runs. update.bat runs the
+        # staged release's installer once this program has stopped.
+        if os.environ.get(FROM_UPDATE_BAT_ENV) == "1":
+            print(f"Installing {release.version}...")
+            return updater.EXIT_UPDATE
+        if not updater.hand_over(HERE, "task"):
+            print(f"The update did not start: {(updater.read_result(HERE) or {}).get('message')}")
+            return 1
+        print(f"{release.version} is being installed in the background; update.log says when "
+              f"it is done.")
+        return 0
     if not updater.run_staged_apply(HERE, echo=True):
         result = updater.read_result(HERE) or {}
         print(f"The update did not install: {result.get('message', 'see update.log')}")
@@ -1331,14 +1470,53 @@ def update_running_monitor(host: str, port: int, version: str) -> int:
     return 1
 
 
-STARTUP_TASK = "KK4ODA Station Monitor"
+STARTUP_TASK = updater.STARTUP_TASK
+FROM_UPDATE_BAT_ENV = "STATION_MONITOR_UPDATE_BAT"  # update.bat installs what `update` stages
+
+
+def selftest() -> int:
+    """For the build: everything the monitor loads only when it needs it is
+    in the exe. Bluetooth itself may be missing (the build machine has none)."""
+    import aiohttp.web  # noqa: F401
+    import bleak
+    import litime_ble
+    import serial  # noqa: F401
+    import victron_ble.devices
+    from Crypto.Cipher import AES  # noqa: F401  (victron_ble decrypts with it)
+    assert hasattr(litime_ble, "BatteryClient") and hasattr(victron_ble.devices,
+                                                             "detect_device_type")
+    if os.name == "nt":
+        import bleak.backends.winrt.client  # noqa: F401
+        import bleak.backends.winrt.scanner  # noqa: F401
+
+    async def scan() -> None:
+        scanner = bleak.BleakScanner(lambda device, adv: None)
+        await scanner.start()
+        await asyncio.sleep(1)
+        await scanner.stop()
+
+    try:
+        asyncio.run(scan())
+        print("Bluetooth: scanning works")
+    except ImportError:
+        raise
+    except Exception as e:
+        print(f"Bluetooth: {type(e).__name__}: {e} (no adapter on this machine is fine)")
+    page = (HERE / "dashboard.html").is_file()
+    print(f"dashboard.html: {'found' if page else 'missing'} in {HERE}")
+    print(f"selftest of {VERSION}: {'ok' if page else 'failed'}")
+    return 0 if page else 1
 
 
 def cli(argv: list[str]) -> int:
     args = [a for a in argv[1:] if not a.startswith("--")]
     flags = {a for a in argv[1:] if a.startswith("--")}
     command = args[0].lower() if args else "start"
-    open_browser = "--open" in flags
+    open_browser = "--open" in flags or (FROZEN and not args)  # the exe was double-clicked
+    if command in ("apply", "rollback"):  # the installer, for StationMonitorConsole.exe
+        return updater.main(argv[1:])
+    if command == "selftest":
+        return selftest()
     if command == "start":
         try:
             return supervise(open_browser)

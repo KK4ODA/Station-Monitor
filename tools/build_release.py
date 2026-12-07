@@ -1,7 +1,9 @@
 """
-Builds the Windows release, dist/StationMonitor-<version>.zip, from the files
-a station runs. config.json is never in it, so an update cannot overwrite a
-station's settings.
+Builds a release zip, dist/StationMonitor-<version>.zip, from the files a
+station runs. config.json is never in it, so an update cannot overwrite a
+station's settings. The published release is tools/build_exe.py's, which adds
+the Windows program to these files; this one alone makes a zip for stations
+that run the monitor with Python (the tests use it).
 
   python tools/build_release.py              build the zip, print its path
   python tools/build_release.py --version    print the version in station_monitor.py
@@ -28,7 +30,6 @@ SHIPPED = [
     "config.example.json",
     "README.md",
     "CHANGELOG.md",
-    "install.bat",
     "run_monitor.bat",
     "run_demo.bat",
     "discover.bat",
@@ -39,6 +40,9 @@ SHIPPED = [
 ]
 NOT_SHIPPED = {
     "config.json",  # KK4ODA's station; each station keeps its own
+    "install.bat",  # makes a Python environment, to run the monitor from a copy of the repository
+    "requirements-build.txt",  # what tools/build_exe.py needs
+    "battery_count.json",  # the monitor's count of the battery's charge, made on the station
 }
 CRLF = {".bat", ".ps1"}  # cmd.exe misreads some batch files with LF line ends
 
@@ -58,8 +62,9 @@ def notes_of(source: Path, version: str) -> str:
         raise SystemExit(f"CHANGELOG.md has no section for {version}")
     return (m.group(1).strip() + "\n\n"
             "**Installing:** download the zip below, unzip it into a folder such as "
-            "`C:\\StationMonitor`, and follow README.md. **Updating:** press **Update now** "
-            "on the dashboard, or run `update.bat`; config.json and the history stay.\n")
+            "`C:\\StationMonitor`, and follow README.md. Python is not needed. "
+            "**Updating:** press **Update now** on the dashboard, or run `update.bat`; "
+            "config.json and the history stay.\n")
 
 
 def unlisted(source: Path) -> list[str]:
@@ -69,7 +74,9 @@ def unlisted(source: Path) -> list[str]:
                   and p.suffix not in (".db", ".log") and not p.name.startswith("config.json"))
 
 
-def build(source: Path = ROOT, out: Path | None = None) -> Path:
+def build(source: Path = ROOT, out: Path | None = None, program: Path | None = None) -> Path:
+    """The zip of SHIPPED from source, and with program (PyInstaller's
+    output folder) every file in it as well."""
     stray = unlisted(source)
     if stray:
         raise SystemExit("not in SHIPPED or NOT_SHIPPED: " + ", ".join(stray))
@@ -83,6 +90,11 @@ def build(source: Path = ROOT, out: Path | None = None) -> Path:
             if Path(name).suffix in CRLF:
                 data = data.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
             z.writestr(name, data)
+        if program is not None:
+            for file in sorted(program.rglob("*")):
+                rel = file.relative_to(program).as_posix()
+                if file.is_file() and rel not in SHIPPED:
+                    z.write(file, rel)
     return path
 
 

@@ -160,7 +160,7 @@
 </main>
 <footer>
   <p>Data from Victron Instant Readout and the LiTime BMS over Bluetooth. Page refreshes every 3 s; history every 60 s.</p>
-  <p><span id="version">Station Monitor</span> <span id="checked"></span>
+  <p><span id="version">Station Monitor</span> <span id="runs"></span> <span id="checked"></span>
     <button id="check-now" title="Ask GitHub now whether a newer version is out">Check for updates</button></p>
 </footer>
 
@@ -203,7 +203,12 @@ async function refreshState() {
       $("b-power").textContent = fmt(v.power_w, 0);
       $("b-v").textContent = fmt(v.voltage_v, 2, "V");
       $("b-a").textContent = (v.current_a > 0 ? "+" : "") + fmt(v.current_a, 1, "A") + (v.current_a > 0.1 ? "  charging" : v.current_a < -0.1 ? "  discharging" : "");
-      $("b-ah").textContent = fmt(v.remaining_ah, 0) + " / " + fmt(v.capacity_ah, 0, "Ah");
+      $("b-ah").textContent = fmt(v.remaining_ah, 0) + " / " + fmt(v.capacity_ah, 0, "Ah")
+        + (v.soc_source === "counted" ? " (counted)" : "");
+      $("b-ah").title = v.soc_source === "counted"
+        ? "The BMS's own figure has stayed at " + fmt(v.remaining_bms_ah, 1) + " Ah while current "
+          + "flowed, so the monitor counts the charge itself from the battery's current."
+        : "The BMS's own figure.";
       $("b-rt").textContent = x.runtime_h ? fmt(x.runtime_h, 1, "h") : "charging or idle";
       $("b-t").textContent = fmt(v.cell_temp_c, 0, "°C") + " / " + fmt(v.bms_temp_c, 0, "°C");
       $("b-cells").innerHTML = (v.cell_volts_v || []).map((c, i) => `<div class="cell">C${i + 1}<br>${c.toFixed(3)}</div>`).join("")
@@ -259,6 +264,8 @@ const esc = t => String(t ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "
 let updateShown = "";
 function renderUpdate(u) {
   $("version").textContent = "Station Monitor " + (u.current || "");
+  $("runs").textContent = u.runs === "python" && u.exe_here
+    ? "· runs with Python; double-click add_to_startup.bat once to run StationMonitor.exe instead" : "";
   $("checked").textContent = u.check_error ? "· could not check for updates: " + u.check_error
     : u.checked ? "· checked for updates at " + new Date(u.checked * 1000).toLocaleTimeString() : "";
   let html = "", failed = false;
