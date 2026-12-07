@@ -1,0 +1,35 @@
+{
+  "_readme": "KK4ODA's station. The Victron keys are blanked here; the station PC's own config.json has the real ones.",
+  "config_version": 2,
+  "listen_host": "0.0.0.0",
+  "listen_port": 8642,
+
+  "victron_devices": [
+    { "name": "SmartSolar MPPT 100/30", "address": "D6:DD:7E:21:10:34", "key": "00000000000000000000000000000000" },
+    { "name": "Blue Smart IP22 12/15",  "address": "F2:BB:49:C8:8C:3E", "key": "00000000000000000000000000000000" }
+  ],
+
+  "litime_battery": { "address": "C8:47:80:7E:5B:7C", "poll_seconds": 10 },
+
+  "vedirect_inverter": { "enabled": false, "com_port": "COM3" },
+
+  "history_interval_seconds": 60,
+  "history_keep_days": 400,
+
+  "alerts": {
+    "ntfy_topic": "",
+    "low_soc_percent": 30,
+    "cold_battery_c": 3,
+    "cell_spread_v": 0.08,
+    "stale_minutes": 5,
+    "repeat_minutes": 60
+  },
+
+  "shutdown": {
+    "enabled": true,
+    "dry_run": true,
+    "soc_percent": 15,
+    "max_voltage": 13.1,
+    "confirm_seconds": 120
+  }
+}
