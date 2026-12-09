@@ -1,5 +1,9 @@
 # Changes
 
+## 1.2.1 (2026-12-09)
+
+- The day's solar yield is in kWh, as the dashboard says. The Victron library gives it in Wh, and versions 1.0.0 to 1.2.0 showed that number under a kWh label: "450 kWh" was 450 Wh. The history is converted once, when 1.2.1 first starts, so the daily summary's bars are right for past days too.
+
 ## 1.2.0 (2026-12-07)
 
 - A Windows program: `StationMonitor.exe`, with no window, and `StationMonitorConsole.exe`, which the batch files run. Python is no longer needed. A station that runs 1.1.0 with Python updates as usual, then runs `add_to_startup.bat` once to switch to the program.

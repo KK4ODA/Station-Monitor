@@ -79,5 +79,33 @@ class ChargerAlarm(unittest.TestCase):
         self.assertIn("stale_solar", sm.evaluate_alerts(cfg, state))
 
 
+
+class SolarYield(unittest.TestCase):
+    def test_victron_ble_gives_wh_and_the_monitor_keeps_kwh(self):
+        self.assertEqual(sm.victron_values({"yield_today": 450, "solar_power": 120}),
+                         {"yield_today": 0.45, "solar_power": 120})
+        self.assertEqual(sm.victron_values({"yield_today": None}), {"yield_today": None})
+
+    def test_a_history_kept_in_wh_is_converted_once(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "station_history.db"
+            old = sqlite3.connect(path)  # as 1.2.0 left it: Wh, user_version 0
+            old.execute("CREATE TABLE samples (" + ", ".join(
+                f"{c} {'INTEGER PRIMARY KEY' if c == 'ts' else 'REAL'}" for c in sm.COLUMNS) + ")")
+            row = [None] * len(sm.COLUMNS)
+            for ts, wh in ((1, 450.0), (2, None)):
+                row[0], row[sm.COLUMNS.index("solar_yield_kwh")] = ts, wh
+                old.execute(f"INSERT INTO samples VALUES ({','.join('?' * len(row))})", row)
+            old.commit()
+            old.close()
+            for _ in range(2):  # the second opening changes nothing
+                db = sm.History(path)
+                got = [r[0] for r in db.conn.execute(
+                    "SELECT solar_yield_kwh FROM samples ORDER BY ts")]
+                db.conn.close()
+                self.assertEqual(got, [0.45, None])
+
+
 if __name__ == "__main__":
     unittest.main()

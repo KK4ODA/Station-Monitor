@@ -55,7 +55,7 @@ from typing import Any, Optional
 
 import updater
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 # Built with PyInstaller, the program is StationMonitor.exe in the folder
 # that holds config.json; run with Python, it is station_monitor.py there.
@@ -286,6 +286,14 @@ ROLE_BY_CLASS = {
 }
 
 
+def victron_values(values: dict) -> dict:
+    """victron_ble gives the day's solar yield in Wh, in 10 Wh steps. The
+    dashboard and the history keep it in kWh, as they say."""
+    if values.get("yield_today") is not None:
+        values["yield_today"] = round(values["yield_today"] / 1000, 3)
+    return values
+
+
 async def run_victron(cfg: dict, state: State) -> None:
     from bleak import BleakScanner
     from victron_ble.devices import detect_device_type
@@ -330,7 +338,7 @@ async def run_victron(cfg: dict, state: State) -> None:
                 except Exception:
                     pass
         role = ROLE_BY_CLASS.get(type(parsed).__name__, "other")
-        state.update(addr, role, names[addr], values, rssi=adv.rssi)
+        state.update(addr, role, names[addr], victron_values(values), rssi=adv.rssi)
 
     while True:
         scanner = None
@@ -689,12 +697,22 @@ COLUMNS = ["ts", "soc", "batt_v", "batt_a", "solar_w", "solar_yield_kwh", "ac_a"
            "load_w", "cell_min", "cell_max", "batt_temp_c", "inv_va"]
 
 
+HISTORY_VERSION = 1  # 1: solar_yield_kwh in kWh; 1.0.0 to 1.2.0 kept Wh there
+
+
 class History:
     def __init__(self, path: Path) -> None:
         self.conn = sqlite3.connect(path, check_same_thread=False)
         self.conn.execute(
             "CREATE TABLE IF NOT EXISTS samples (" + ", ".join(
                 f"{c} {'INTEGER PRIMARY KEY' if c == 'ts' else 'REAL'}" for c in COLUMNS) + ")")
+        if self.conn.execute("PRAGMA user_version").fetchone()[0] < 1:
+            n = self.conn.execute("UPDATE samples SET solar_yield_kwh = solar_yield_kwh / 1000.0 "
+                                  "WHERE solar_yield_kwh IS NOT NULL").rowcount
+            if n:
+                log.info("History: the day's solar yield was kept in Wh under a kWh label; "
+                         "%d samples converted to kWh", n)
+        self.conn.execute(f"PRAGMA user_version = {HISTORY_VERSION}")
         self.conn.commit()
         self.lock = threading.Lock()
 
